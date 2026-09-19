@@ -799,7 +799,7 @@ PanelWindow {
                         spacing: 8
 
                         Text {
-                            text: "MOTOR FREERDP (CLIENTE)"
+                            text: "MOTOR RDP (CLIENTE)"
                             font.pixelSize: 11
                             font.bold: true
                             color: root.colMuted
@@ -811,9 +811,10 @@ PanelWindow {
 
                             Repeater {
                                 model: [
-                                    { id: "x11", label: "X11 (VAAPI / H.264)", icon: "󰍹" },
+                                    { id: "x11", label: "X11 (VAAPI)", icon: "󰍹" },
                                     { id: "sdl", label: "SDL3 (Wayland)", icon: "󰨇" },
-                                    { id: "wayland", label: "Wayland (wl)", icon: "󰟀" }
+                                    { id: "wayland", label: "Wayland (wl)", icon: "󰟀" },
+                                    { id: "ironrdp", label: "IronRDP (Rust)", icon: "󱘗" }
                                 ]
                                 delegate: Rectangle {
                                     id: clientChip

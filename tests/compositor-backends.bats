@@ -314,7 +314,7 @@ _hypr_clients_json()  { cat "${TESTS_DIR}/fixtures/compositor/hypr-clients.json"
   # Engine-side (D9): count is forced to 1 under none before build_mon_flags.
   count=1
   build_mon_flags "$count" ""
-  [ "${MON_FLAGS[*]}" = "/f" ]
+  [ "${MON_FLAGS[*]}" = "/f +dynamic-resolution" ]
   compute_dpi_flags
   [ "${#DPI_FLAGS[@]}" = "0" ]
   [ "$IS_HIDPI" = "0" ]

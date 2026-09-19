@@ -61,7 +61,7 @@ load test_helper
   [ "${CLIENT:-}" = "ironrdp" ] || fail "CLIENT not assigned ironrdp"
 }
 
-@test "engine_recognizes_ironrdp_client_binary" {
+@test "engine_recognizes_ironrdp_client" {
   local engine="${REPO_ROOT}/engine/rdp-connect"
   [ -f "$engine" ] || fail "engine missing"
   run bash -c "grep -vE '^[[:space:]]*#' '$engine' | grep -cF 'ironrdp-viewer'"

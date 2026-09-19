@@ -159,7 +159,20 @@ source "$LIB_FILE"
 # wofi|rofi launcher OR-check is deferred to selector mode (only needed there).
 # The compositor CLI is NOT in this fixed list: it is detection-conditional
 # (compositor-aware D7) — see detect_compositor right after load_language.
-require_cmd xfreerdp3 freerdp3
+_pre_client="${_client_override:-${CLIENT:-}}"
+if [ -z "$_pre_client" ] && [ -n "${1:-}" ]; then
+    _pf_cand="$HOME/.config/rdp/profiles/${1}.env"
+    if [ -f "$_pf_cand" ]; then
+        _pre_client=$(grep -E '^[[:space:]]*CLIENT=' "$_pf_cand" 2>/dev/null | head -n1 | cut -d= -f2- | tr -d '"'\'' ' || true)
+    fi
+    unset _pf_cand
+fi
+
+if [ "$_pre_client" = "ironrdp" ] || [ "$_pre_client" = "iron" ]; then
+    require_cmd ironrdp-viewer ironrdp-viewer
+else
+    require_cmd xfreerdp3 freerdp3
+fi
 require_cmd jq jq
 require_cmd notify-send libnotify
 require_cmd flock util-linux
@@ -168,36 +181,39 @@ require_cmd flock util-linux
 # support would either leak the password via /p: on the command line or hang
 # forever reading stdin. The feature gate MUST fail loudly — NEVER silently
 # fall back to /p:.
-if ! xfreerdp3 /help 2>&1 | grep -q from-stdin; then
-    echo "ERROR: xfreerdp3 build does not support /from-stdin:force." >&2
-    echo "       Install a FreeRDP3 build with stdin credential support." >&2
-    exit 1
-fi
-
-# Peripheral capability gates (usb-redirect-clipboard-windowrules change).
-# Probe xfreerdp3 /help for /drive:, clipboard, /usb: support. Decision matrix:
-#   /drive: default-ON  → hard-fail (users expect it; silent loss surprises)
-#   +clipboard default-ON → hard-fail (same rationale)
-#   /usb: opt-in        → silent-skip + WARN (degrade, never hang/reject)
-# /from-stdin:force gate above stays primary and unchanged (R4).
 _HAS_USB=0 _HAS_DRIVE=0 _HAS_CLIPBOARD=0
-_xfreerdp3_help=$(xfreerdp3 /help 2>&1 || true)
-if printf '%s' "$_xfreerdp3_help" | grep -qE '/drive:'; then
-    _HAS_DRIVE=1
-else
-    echo "ERROR: xfreerdp3 build lacks /drive: support (required for shared drive)." >&2
-    exit 1
+if [ "$_pre_client" != "ironrdp" ] && [ "$_pre_client" != "iron" ]; then
+    if ! xfreerdp3 /help 2>&1 | grep -q from-stdin; then
+        echo "ERROR: xfreerdp3 build does not support /from-stdin:force." >&2
+        echo "       Install a FreeRDP3 build with stdin credential support." >&2
+        exit 1
+    fi
+
+    # Peripheral capability gates (usb-redirect-clipboard-windowrules change).
+    # Probe xfreerdp3 /help for /drive:, clipboard, /usb: support. Decision matrix:
+    #   /drive: default-ON  → hard-fail (users expect it; silent loss surprises)
+    #   +clipboard default-ON → hard-fail (same rationale)
+    #   /usb: opt-in        → silent-skip + WARN (degrade, never hang/reject)
+    # /from-stdin:force gate above stays primary and unchanged (R4).
+    _xfreerdp3_help=$(xfreerdp3 /help 2>&1 || true)
+    if printf '%s' "$_xfreerdp3_help" | grep -qE '/drive:'; then
+        _HAS_DRIVE=1
+    else
+        echo "ERROR: xfreerdp3 build lacks /drive: support (required for shared drive)." >&2
+        exit 1
+    fi
+    if printf '%s' "$_xfreerdp3_help" | grep -q clipboard; then
+        _HAS_CLIPBOARD=1
+    else
+        echo "ERROR: xfreerdp3 build lacks clipboard support (required for clipboard sync)." >&2
+        exit 1
+    fi
+    if printf '%s' "$_xfreerdp3_help" | grep -qE '/usb:'; then
+        _HAS_USB=1
+    fi
+    unset _xfreerdp3_help
 fi
-if printf '%s' "$_xfreerdp3_help" | grep -q clipboard; then
-    _HAS_CLIPBOARD=1
-else
-    echo "ERROR: xfreerdp3 build lacks clipboard support (required for clipboard sync)." >&2
-    exit 1
-fi
-if printf '%s' "$_xfreerdp3_help" | grep -qE '/usb:'; then
-    _HAS_USB=1
-fi
-unset _xfreerdp3_help
+unset _pre_client
 
 # --- DETECCIÓN Y CARGA DE IDIOMA (i18n) ---
 # Cargado a través del parser endurecido (F2: no `source`). El modo `i18n`
@@ -1568,8 +1584,6 @@ export WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-0}
 
 notify-send -i display "RDP Framework" "$(printf "$MSG_CONNECTING" "$PROFILE" "$MON_COUNT")" || true
 
-log_event "INFO" "Lanzando ${_RDP_CLIENT} mediante STDIN seguro..."
-
 # --- EJECUCIÓN (Contraseña oculta de la tabla de procesos ps aux) ---
 # xfreerdp3 runs inside a subshell that CLOSES fd 200 (the lock fd), so
 # xfreerdp3 and any process it spawns do NOT inherit the flock. Only the main
@@ -1580,22 +1594,17 @@ log_event "INFO" "Lanzando ${_RDP_CLIENT} mediante STDIN seguro..."
 # EOF — so the engine exits as soon as xfreerdp3 dies, even if orphaned child
 # processes momentarily hold the output pipe open (the lock-leak root cause).
 if [ "$_eff_client" = "ironrdp" ] || [ "$_eff_client" = "iron" ]; then
+    log_event "INFO" "Lanzando ${_RDP_CLIENT} mediante variables de entorno seguras..."
     _iron_flags=()
     [ -n "$USER_RDP" ] && _iron_flags+=("-u" "$USER_RDP")
     [ -n "$DOMAIN" ] && _iron_flags+=("-d" "$DOMAIN")
-    if [ "${CLIPBOARD_SYNC:-1}" = "1" ]; then
-        _iron_flags+=("--clipboard-type" "Enable")
-    else
-        _iron_flags+=("--clipboard-type" "Disable")
-    fi
-    if [ "${AUDIO_REDIRECT:-1}" = "1" ]; then
-        _iron_flags+=("--microphone")
-    fi
+    [ "${CLIPBOARD_SYNC:-1}" = "1" ] && _iron_flags+=("--clipboard-type" "Enable") || _iron_flags+=("--clipboard-type" "Disable")
     if [ -n "${_SINGLE_W:-}" ] && [ -n "${_SINGLE_H:-}" ]; then
         _iron_flags+=("--desktop-width" "$_SINGLE_W" "--desktop-height" "$_SINGLE_H")
     elif [ -n "${_SPAN_W:-}" ] && [ -n "${_SPAN_H:-}" ]; then
         _iron_flags+=("--desktop-width" "$_SPAN_W" "--desktop-height" "$_SPAN_H")
     fi
+    # RDP_PASSWORD in subshell keeps secret out of ps aux
     { exec 200>&-; RDP_PASSWORD="$PASS_RDP" ${_RDP_CLIENT} "${_iron_flags[@]}" "$HOST"; } > >(while IFS= read -r _rdp_line; do
         _rdp_ts="[$(date '+%Y-%m-%d %H:%M:%S')] [RDP] $_rdp_line"
         printf '%s\n' "$_rdp_ts" >> "$LOG_FILE"
@@ -1605,6 +1614,8 @@ if [ "$_eff_client" = "ironrdp" ] || [ "$_eff_client" = "iron" ]; then
     done) 2>&1
     exit $?
 fi
+
+log_event "INFO" "Lanzando ${_RDP_CLIENT} mediante STDIN seguro..."
 
 echo "$PASS_RDP" | { exec 200>&-; ${_RDP_CLIENT} \
   /v:"$HOST" \

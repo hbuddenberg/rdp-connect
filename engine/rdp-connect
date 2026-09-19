@@ -125,7 +125,7 @@ ${C_BOLD}Usage:${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--dynamic-resolution${C_R} ${C_KEY}<profile>${C_R} ${C_DIM}No-op (single mode is always dynamic-resolution now)${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--monitors${C_R} ${C_KEY}<n>${C_R} ${C_KEY}<profile>${C_R}     ${C_DIM}Multi/span/expand: use first <n> detected monitors${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--monitor-order${C_R} ${C_KEY}<ids>${C_R} ${C_KEY}<profile>${C_R}  ${C_DIM}Multi/span/expand: monitor IDs in order (or a description substring, e.g. "ASUS", to survive port/id renumbering across reboots)${C_R}
-  ${C_CMD}rdp-connect${C_R} ${C_FLAG}--client${C_R} ${C_KEY}<x11|sdl|wayland>${C_R} ${C_KEY}<profile>${C_R}  ${C_DIM}Choose the FreeRDP client binary${C_R}
+  ${C_CMD}rdp-connect${C_R} ${C_FLAG}--client${C_R} ${C_KEY}<x11|sdl|wayland|ironrdp>${C_R} ${C_KEY}<profile>${C_R}  ${C_DIM}Choose the RDP client binary (FreeRDP3 / IronRDP)${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--version${C_R} | ${C_FLAG}-V${C_R}               ${C_DIM}Show version${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--help${C_R} | ${C_FLAG}-h${C_R}                  ${C_DIM}Show this help message${C_R}
 
@@ -1397,6 +1397,11 @@ _eff_client="${_client_override:-${CLIENT:-x11}}"
 CLIENT_FLAGS=()
 _gfx_flag=""
 case "$_eff_client" in
+    ironrdp|iron)
+        _RDP_CLIENT=ironrdp-viewer
+        WM_CLASS="ironrdp-viewer"
+        log_event "INFO" "Cliente IronRDP (ironrdp-viewer). Backend Rust (Devolutions)."
+        ;;
     sdl)
         _RDP_CLIENT=sdl-freerdp3
         export FREERDP_WLROOTS_HACK=1
@@ -1574,6 +1579,33 @@ log_event "INFO" "Lanzando ${_RDP_CLIENT} mediante STDIN seguro..."
 # { ... } group (i.e. xfreerdp3 itself) to finish — NOT for the pipe to reach
 # EOF — so the engine exits as soon as xfreerdp3 dies, even if orphaned child
 # processes momentarily hold the output pipe open (the lock-leak root cause).
+if [ "$_eff_client" = "ironrdp" ] || [ "$_eff_client" = "iron" ]; then
+    _iron_flags=()
+    [ -n "$USER_RDP" ] && _iron_flags+=("-u" "$USER_RDP")
+    [ -n "$DOMAIN" ] && _iron_flags+=("-d" "$DOMAIN")
+    if [ "${CLIPBOARD_SYNC:-1}" = "1" ]; then
+        _iron_flags+=("--clipboard-type" "Enable")
+    else
+        _iron_flags+=("--clipboard-type" "Disable")
+    fi
+    if [ "${AUDIO_REDIRECT:-1}" = "1" ]; then
+        _iron_flags+=("--microphone")
+    fi
+    if [ -n "${_SINGLE_W:-}" ] && [ -n "${_SINGLE_H:-}" ]; then
+        _iron_flags+=("--desktop-width" "$_SINGLE_W" "--desktop-height" "$_SINGLE_H")
+    elif [ -n "${_SPAN_W:-}" ] && [ -n "${_SPAN_H:-}" ]; then
+        _iron_flags+=("--desktop-width" "$_SPAN_W" "--desktop-height" "$_SPAN_H")
+    fi
+    { exec 200>&-; RDP_PASSWORD="$PASS_RDP" ${_RDP_CLIENT} "${_iron_flags[@]}" "$HOST"; } > >(while IFS= read -r _rdp_line; do
+        _rdp_ts="[$(date '+%Y-%m-%d %H:%M:%S')] [RDP] $_rdp_line"
+        printf '%s\n' "$_rdp_ts" >> "$LOG_FILE"
+        if [ "${VERBOSE:-0}" = "1" ]; then
+            printf '%s\n' "$_rdp_ts" >&2
+        fi
+    done) 2>&1
+    exit $?
+fi
+
 echo "$PASS_RDP" | { exec 200>&-; ${_RDP_CLIENT} \
   /v:"$HOST" \
   ${DOMAIN:+/d:"$DOMAIN"} \

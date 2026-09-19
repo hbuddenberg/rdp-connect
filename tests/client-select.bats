@@ -51,3 +51,23 @@ load test_helper
   [ "$status" -eq 0 ] || fail "grep failed"
   [ "$output" != "0" ] || fail "SDL_VIDEODRIVER=wayland not set for sdl client"
 }
+
+@test "parse_env_safe_accepts_CLIENT_ironrdp" {
+  local tmp _rc
+  tmp="$(mktemp)"; printf 'CLIENT=ironrdp\n' > "$tmp"
+  parse_env_safe "$tmp" profile && _rc=0 || _rc=$?
+  rm -f "$tmp"
+  [ "$_rc" -eq 0 ] || fail "CLIENT=ironrdp rejected (rc=$_rc)"
+  [ "${CLIENT:-}" = "ironrdp" ] || fail "CLIENT not assigned ironrdp"
+}
+
+@test "engine_recognizes_ironrdp_client_binary" {
+  local engine="${REPO_ROOT}/engine/rdp-connect"
+  [ -f "$engine" ] || fail "engine missing"
+  run bash -c "grep -vE '^[[:space:]]*#' '$engine' | grep -cF 'ironrdp-viewer'"
+  [ "$status" -eq 0 ] || fail "grep failed"
+  [ "$output" != "0" ] || fail "ironrdp-viewer binary not referenced in CODE"
+  run bash -c "grep -F -- '--client' '$engine' | grep -F 'ironrdp'"
+  [ "$status" -eq 0 ] || fail "--client help does not mention ironrdp"
+}
+

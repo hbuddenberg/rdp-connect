@@ -53,6 +53,7 @@ declare -gA _PROFILE_KEYS=(
   [WEBCAM_REDIRECT]=1
   [DISABLE_DPI]=1
   [FULLSCREEN]=1
+  [SMART_SIZING]=1
 )
 
 # ---------------------------------------------------------------------------

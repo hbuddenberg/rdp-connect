@@ -47,6 +47,7 @@ MONITOR_MODE_OVERRIDE=""
 MONITORS_OVERRIDE=""            # --monitors <n>   (multi: use first N detected)
 MONITOR_ORDER_OVERRIDE=""       # --monitor-order <ids>  (multi: explicit id order)
 DYNAMIC_RESOLUTION_OVERRIDE=""  # --dynamic-resolution  (single: +dynamic-resolution)
+SMART_SIZING_OVERRIDE=""        # --smart-sizing / --no-smart-sizing
 _EDIT_PROFILE=""                # --edit <profile> (edit profile and exit)
 _DELETE_PROFILE=""              # --delete <profile> (delete profile and exit)
 _SAVE_PROFILE=""                # --save-profile <profile> (save/update profile and exit)
@@ -55,18 +56,22 @@ _SET_HOST=""
 _SET_USER=""
 _SET_PASS=""
 _SET_DOMAIN=""
+_EXTRA_ARGS_OVERRIDE=""
 _new_args=()
 while [ $# -gt 0 ]; do
     case "$1" in
         -v|--verbose)         VERBOSE=1; shift ;;
         --no-audio)           NO_AUDIO=1; shift ;;
         --single-mon)         MONITOR_MODE_OVERRIDE=single; shift ;;
-        --multi-mon)          MONITOR_MODE_OVERRIDE=multi; shift ;;
+        --multi-mon|--multimon) MONITOR_MODE_OVERRIDE=multi; shift ;;
+        --smart-sizing)       SMART_SIZING_OVERRIDE=1; shift ;;
+        --no-smart-sizing)    SMART_SIZING_OVERRIDE=0; shift ;;
         --span)               MONITOR_MODE_OVERRIDE=span; shift ;;
         --dynamic-resolution) export DYNAMIC_RESOLUTION_OVERRIDE=1; shift ;;
         --monitors)           MONITORS_OVERRIDE="${2:-}"; shift; shift || true ;;
         --monitor-order)      MONITOR_ORDER_OVERRIDE="${2:-}"; shift; shift || true ;;
         --client)             _client_override="${2:-}"; shift; shift || true ;;
+        --extra-args|--extra) _EXTRA_ARGS_OVERRIDE="${2:-}"; shift; shift || true ;;
         --edit)               _EDIT_PROFILE="${2:-}"; shift; shift || true ;;
         --delete|--rm)        _DELETE_PROFILE="${2:-}"; shift; shift || true ;;
         --save-profile|--save) _SAVE_PROFILE="${2:-}"; shift; shift || true ;;
@@ -119,13 +124,15 @@ ${C_BOLD}Usage:${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}-v${C_R} ${C_KEY}<profile>${C_R}                   ${C_DIM}Verbose: milestones + xfreerdp3 output on stderr${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--no-audio${C_R} ${C_KEY}<profile>${C_R}           ${C_DIM}Disable audio redirect (sound stays on remote)${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--single-mon${C_R} ${C_KEY}<profile>${C_R}         ${C_DIM}Single-monitor (DEFAULT): floating, fullscreen on launch, always resizable${C_R}
-  ${C_CMD}rdp-connect${C_R} ${C_FLAG}--multi-mon${C_R} ${C_KEY}<profile>${C_R}          ${C_DIM}Multi-monitor (all monitors; cramped under Hyprland)${C_R}
+  ${C_CMD}rdp-connect${C_R} ${C_FLAG}--multi-mon${C_R} | ${C_FLAG}--multimon${C_R} ${C_KEY}<profile>${C_R} ${C_DIM}Multi-monitor (all monitors; cramped under Hyprland)${C_R}
+  ${C_CMD}rdp-connect${C_R} ${C_FLAG}--smart-sizing${C_R} ${C_KEY}<profile>${C_R}       ${C_DIM}Scale remote desktop to window size (smart-sizing)${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--span${C_R} ${C_KEY}<profile>${C_R}               ${C_DIM}Unify monitors into ONE floating window (canvas auto-detected)${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--expand${C_R} ${C_KEY}<profile>${C_R}             ${C_DIM}Apply the span layout to an ALREADY RUNNING session (bind to a key)${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--dynamic-resolution${C_R} ${C_KEY}<profile>${C_R} ${C_DIM}No-op (single mode is always dynamic-resolution now)${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--monitors${C_R} ${C_KEY}<n>${C_R} ${C_KEY}<profile>${C_R}     ${C_DIM}Multi/span/expand: use first <n> detected monitors${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--monitor-order${C_R} ${C_KEY}<ids>${C_R} ${C_KEY}<profile>${C_R}  ${C_DIM}Multi/span/expand: monitor IDs in order (or a description substring, e.g. "ASUS", to survive port/id renumbering across reboots)${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--client${C_R} ${C_KEY}<x11|sdl|wayland|ironrdp>${C_R} ${C_KEY}<profile>${C_R}  ${C_DIM}Choose the RDP client binary (FreeRDP3 / IronRDP)${C_R}
+  ${C_CMD}rdp-connect${C_R} ${C_FLAG}--extra-args${C_R} ${C_KEY}<args>${C_R} ${C_KEY}<profile>${C_R}  ${C_DIM}Pass volatile extra arguments to RDP client (e.g. "/multimon:force")${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--version${C_R} | ${C_FLAG}-V${C_R}               ${C_DIM}Show version${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--help${C_R} | ${C_FLAG}-h${C_R}                  ${C_DIM}Show this help message${C_R}
 
@@ -536,6 +543,9 @@ QS_CLIPBOARD=""
 QS_DRIVE=""
 QS_USB=""
 QS_WEBCAM=""
+QS_SMART_SIZING=""
+QS_MULTIMON=""
+QS_EXTRA_ARGS=""
 
 run_quickshell_selector() {
     local qs_ui=""
@@ -559,7 +569,7 @@ run_quickshell_selector() {
     local p_entries=()
     for _pf in "$PROFILES_DIR"/*.env; do
         [ -f "$_pf" ] || continue
-        local _pn _ph _pu _ppass _pdom _pa _pc _pd _pusb _pweb _m_ord _m_arr
+        local _pn _ph _pu _ppass _pdom _pa _pc _pd _pusb _pweb _m_ord _m_arr _psmart _pmode _pmultimon
         _pn=$(basename "$_pf" .env)
         _ph=$(grep -m1 '^HOST=' "$_pf" 2>/dev/null | cut -d= -f2- | sed 's/^"//; s/" *#.*//; s/"$//' || true)
         _pu=$(grep -m1 '^USER_RDP=' "$_pf" 2>/dev/null | cut -d= -f2- | sed 's/^"//; s/" *#.*//; s/"$//' || true)
@@ -570,6 +580,10 @@ run_quickshell_selector() {
         _pd=$(grep -m1 '^DRIVE_REDIRECT=' "$_pf" 2>/dev/null | cut -d= -f2- | tr -cd '0-9' || echo "1")
         _pusb=$(grep -m1 '^USB_REDIRECT=' "$_pf" 2>/dev/null | cut -d= -f2- | tr -cd '0-9' || echo "0")
         _pweb=$(grep -m1 '^WEBCAM_REDIRECT=' "$_pf" 2>/dev/null | cut -d= -f2- | tr -cd '0-9' || echo "0")
+        _psmart=$(grep -m1 '^SMART_SIZING=' "$_pf" 2>/dev/null | cut -d= -f2- | tr -cd '0-9' || echo "0")
+        _pmode=$(grep -m1 '^MONITOR_MODE=' "$_pf" 2>/dev/null | cut -d= -f2- | sed 's/^"//; s/" *#.*//; s/"$//' || true)
+        _pmultimon=0
+        [ "$_pmode" = "multi" ] && _pmultimon=1
         _m_ord=$(grep -m1 '^MONITOR_ORDER=' "$_pf" 2>/dev/null | cut -d= -f2- | sed 's/^"//; s/" *#.*//; s/"$//' || true)
         _m_arr="[]"
         if [ -n "$_m_ord" ]; then
@@ -594,8 +608,11 @@ run_quickshell_selector() {
             --argjson drive "${_pd:-1}" \
             --argjson usb "${_pusb:-0}" \
             --argjson webcam "${_pweb:-0}" \
+            --argjson smart_sizing "${_psmart:-0}" \
+            --argjson multimon "${_pmultimon:-0}" \
+            --arg monitor_mode "${_pmode:-single}" \
             --argjson monitors "${_m_arr}" \
-            '{name: $name, host: $host, user: $user, pass: $pass, domain: $domain, client: $client, fullscreen: $fullscreen, audio: $audio, clipboard: $clipboard, drive: $drive, usb: $usb, webcam: $webcam, monitors: $monitors}')" )
+            '{name: $name, host: $host, user: $user, pass: $pass, domain: $domain, client: $client, fullscreen: $fullscreen, audio: $audio, clipboard: $clipboard, drive: $drive, usb: $usb, webcam: $webcam, smart_sizing: $smart_sizing, multimon: $multimon, monitor_mode: $monitor_mode, monitors: $monitors}')" )
     done
 
     local profiles_json="[]"
@@ -628,6 +645,9 @@ run_quickshell_selector() {
             QS_WEBCAM=$(jq -r 'if .webcam == true then 1 else 0 end' "${result_file}" 2>/dev/null || echo 0)
             QS_CLIENT=$(jq -r '.client // ""' "${result_file}" 2>/dev/null || true)
             QS_FULLSCREEN=$(jq -r 'if .fullscreen == false then 0 else 1 end' "${result_file}" 2>/dev/null || echo 1)
+            QS_EXTRA_ARGS=$(jq -r '.extra_args // ""' "${result_file}" 2>/dev/null || true)
+            QS_SMART_SIZING=$(jq -r 'if .smart_sizing == true then 1 else 0 end' "${result_file}" 2>/dev/null || echo 0)
+            QS_MULTIMON=$(jq -r 'if .multimon == true then 1 else 0 end' "${result_file}" 2>/dev/null || echo 0)
             rm -f "${result_file}" "${data_file}" 2>/dev/null || true
             return 0
         fi
@@ -722,18 +742,30 @@ if [ -n "${QS_PROFILE:-}" ]; then
     [ -n "$QS_WEBCAM" ] && WEBCAM_REDIRECT="$QS_WEBCAM" && set_profile_key "$ENV_FILE" "WEBCAM_REDIRECT" "$QS_WEBCAM"
     [ -n "${QS_CLIENT:-}" ] && CLIENT="$QS_CLIENT" && _client_override="$QS_CLIENT" && set_profile_key "$ENV_FILE" "CLIENT" "$QS_CLIENT"
     [ -n "${QS_FULLSCREEN:-}" ] && FULLSCREEN="$QS_FULLSCREEN" && set_profile_key "$ENV_FILE" "FULLSCREEN" "$QS_FULLSCREEN"
+    [ -n "${QS_SMART_SIZING:-}" ] && SMART_SIZING="$QS_SMART_SIZING" && set_profile_key "$ENV_FILE" "SMART_SIZING" "$QS_SMART_SIZING"
+    if [ "${QS_MULTIMON:-}" = "1" ]; then
+        MONITOR_MODE="multi"
+        set_profile_key "$ENV_FILE" "MONITOR_MODE" "multi"
+    elif [ "${QS_MULTIMON:-}" = "0" ]; then
+        MONITOR_MODE="single"
+        set_profile_key "$ENV_FILE" "MONITOR_MODE" "single"
+    fi
     if [ -n "$QS_MONITORS" ]; then
         MONITOR_ORDER="$QS_MONITORS"
         set_profile_key "$ENV_FILE" "MONITOR_ORDER" "$QS_MONITORS"
         IFS=',' read -ra _qs_m_ids <<< "$QS_MONITORS"
         if [ "${#_qs_m_ids[@]}" -eq 1 ]; then
-            MONITOR_MODE="single"
             MONITOR_ID="${_qs_m_ids[0]}"
-            set_profile_key "$ENV_FILE" "MONITOR_MODE" "single"
             set_profile_key "$ENV_FILE" "MONITOR_ID" "$MONITOR_ID"
+            if [ -z "${QS_MULTIMON:-}" ]; then
+                MONITOR_MODE="single"
+                set_profile_key "$ENV_FILE" "MONITOR_MODE" "single"
+            fi
         else
-            MONITOR_MODE="span"
-            set_profile_key "$ENV_FILE" "MONITOR_MODE" "span"
+            if [ -z "${QS_MULTIMON:-}" ]; then
+                MONITOR_MODE="multi"
+                set_profile_key "$ENV_FILE" "MONITOR_MODE" "multi"
+            fi
         fi
     fi
 fi
@@ -1404,6 +1436,46 @@ build_drive_flags
 build_clipboard_flags
 build_webcam_flags
 
+# Argumentos extra volátiles (Quickshell selector o flag CLI --extra-args)
+EXTRA_FLAGS=()
+_effective_extra="${_EXTRA_ARGS_OVERRIDE:-${QS_EXTRA_ARGS:-}}"
+if [ -n "$_effective_extra" ]; then
+    read -r -a EXTRA_FLAGS <<< "$_effective_extra"
+fi
+
+# SMART_SIZING: profile key, CLI flag o Quickshell switch
+_eff_smart_sizing="${SMART_SIZING_OVERRIDE:-${QS_SMART_SIZING:-${SMART_SIZING:-0}}}"
+if [ "$_eff_smart_sizing" = "1" ]; then
+    if ! printf '%s\n' "${EXTRA_FLAGS[@]}" | grep -qE '^/smart-sizing(:|$)'; then
+        EXTRA_FLAGS+=("/smart-sizing")
+    fi
+    log_event "INFO" "Smart sizing activo: /smart-sizing"
+fi
+
+# FreeRDP: /smart-sizing en multi-monitor proyecta el escritorio entero en cada ventana.
+# Se deshabilita en modo multi para evitar que se vean las 3 pantallas en cada monitor.
+if [ "${_EFF_MODE:-multi}" = "multi" ]; then
+    if printf '%s\n' "${EXTRA_FLAGS[@]}" | grep -qE '^/smart-sizing(:|$)'; then
+        log_event "WARN" "Smart sizing incompatible con multi-monitor (evita duplicación de pantallas); omitiendo /smart-sizing."
+        _filtered_extra_flags=()
+        for _f in "${EXTRA_FLAGS[@]}"; do
+            [[ "$_f" =~ ^/smart-sizing(:|$) ]] || _filtered_extra_flags+=("$_f")
+        done
+        EXTRA_FLAGS=("${_filtered_extra_flags[@]}")
+        unset _filtered_extra_flags _f
+    fi
+fi
+
+# FreeRDP: /smart-sizing y +dynamic-resolution son mutuamente excluyentes
+if printf '%s\n' "${EXTRA_FLAGS[@]}" | grep -qE '^/smart-sizing(:|$)'; then
+    _filtered_mon_flags=()
+    for _flag in "${MON_FLAGS[@]}"; do
+        [ "$_flag" != "+dynamic-resolution" ] && _filtered_mon_flags+=("$_flag")
+    done
+    MON_FLAGS=("${_filtered_mon_flags[@]}")
+    unset _filtered_mon_flags _flag
+fi
+
 # --- CLIENT SELECTION (x11 [default] | sdl | wayland) ---
 # Selects the FreeRDP binary + client-specific env + extra flags.
 #   x11     -> xfreerdp3    (XWayland; best for single-mon)
@@ -1605,7 +1677,7 @@ if [ "$_eff_client" = "ironrdp" ] || [ "$_eff_client" = "iron" ]; then
         _iron_flags+=("--desktop-width" "$_SPAN_W" "--desktop-height" "$_SPAN_H")
     fi
     # RDP_PASSWORD in subshell keeps secret out of ps aux
-    { exec 200>&-; RDP_PASSWORD="$PASS_RDP" ${_RDP_CLIENT} "${_iron_flags[@]}" "$HOST"; } > >(while IFS= read -r _rdp_line; do
+    { exec 200>&-; RDP_PASSWORD="$PASS_RDP" ${_RDP_CLIENT} "${_iron_flags[@]}" "${EXTRA_FLAGS[@]}" "$HOST"; } > >(while IFS= read -r _rdp_line; do
         _rdp_ts="[$(date '+%Y-%m-%d %H:%M:%S')] [RDP] $_rdp_line"
         printf '%s\n' "$_rdp_ts" >> "$LOG_FILE"
         if [ "${VERBOSE:-0}" = "1" ]; then
@@ -1638,6 +1710,7 @@ echo "$PASS_RDP" | { exec 200>&-; ${_RDP_CLIENT} \
   "${DRIVE_FLAGS[@]}" \
   "${USB_FLAGS[@]}" \
   "${WEBCAM_FLAGS[@]}" \
+  "${EXTRA_FLAGS[@]}" \
   /network:auto \
   ${_gfx_flag} \
   +fonts \

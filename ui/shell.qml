@@ -48,8 +48,11 @@ PanelWindow {
     property bool optDrive: true
     property bool optUsb: false
     property bool optWebcam: false
+    property bool optSmartSizing: false
+    property bool optMultimon: false
     property string optClient: "x11"
     property bool optFullscreen: true
+    property string optExtraArgs: ""
 
     // Delete confirmation state
     property string profileToDelete: ""
@@ -105,7 +108,10 @@ PanelWindow {
         root.optUsb = (p.usb === 1);
         root.optWebcam = (p.webcam === 1);
         root.optFullscreen = (p.fullscreen !== 0);
+        root.optSmartSizing = (p.smart_sizing === 1);
+        root.optMultimon = (p.multimon === 1 || p.monitor_mode === "multi" || (p.monitors && p.monitors.length > 1));
         root.optClient = (p.client && p.client.length > 0) ? p.client : "x11";
+        root.optExtraArgs = "";
 
         if (p.monitors && Array.isArray(p.monitors) && p.monitors.length > 0) {
             var m = {};
@@ -114,6 +120,24 @@ PanelWindow {
             }
             root.checkedMonitors = m;
         }
+    }
+
+    function toggleMultimon(enabled) {
+        root.optMultimon = enabled;
+        if (enabled) {
+            root.optSmartSizing = false;
+        }
+        var m = {};
+        if (enabled) {
+            for (var i = 0; i < root.monitors.length; i++) {
+                m[root.monitors[i].id] = true;
+            }
+        } else {
+            if (root.monitors.length > 0) {
+                m[root.monitors[0].id] = true;
+            }
+        }
+        root.checkedMonitors = m;
     }
 
     function doConnect() {
@@ -137,7 +161,10 @@ PanelWindow {
             clipboard: root.optClipboard,
             drive: root.optDrive,
             usb: root.optUsb,
-            webcam: root.optWebcam
+            webcam: root.optWebcam,
+            smart_sizing: root.optSmartSizing,
+            multimon: root.optMultimon,
+            extra_args: root.optExtraArgs
         };
 
         writeResultProc.command = ["bash", "-c", "cat > " + root.resultFile + " << 'EOJSON'\n" + JSON.stringify(res, null, 2) + "\nEOJSON\n"];
@@ -278,6 +305,8 @@ PanelWindow {
                 drive: 1,
                 usb: 0,
                 webcam: 0,
+                smart_sizing: 0,
+                multimon: 0,
                 monitors: []
             };
             var updatedList = root.profiles.slice();
@@ -594,11 +623,31 @@ PanelWindow {
                     color: root.colBorder
                 }
 
-                // Right Panel: Monitor & Features Tuning
-                ColumnLayout {
+                // Right Panel: Monitor & Features Tuning (Scrollable)
+                ScrollView {
+                    id: rightScroll
                     Layout.fillWidth: true
                     Layout.fillHeight: true
-                    spacing: 16
+                    clip: true
+                    ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                    ScrollBar.vertical: ScrollBar {
+                        parent: rightScroll
+                        anchors.top: rightScroll.top
+                        anchors.right: rightScroll.right
+                        anchors.bottom: rightScroll.bottom
+                        policy: ScrollBar.AsNeeded
+                        width: 4
+                        contentItem: Rectangle {
+                            implicitWidth: 4
+                            radius: 2
+                            color: root.colAccent
+                            opacity: 0.5
+                        }
+                    }
+
+                    ColumnLayout {
+                        width: rightScroll.availableWidth - 4
+                        spacing: 14
 
                     // Monitors section
                     ColumnLayout {
@@ -644,6 +693,9 @@ PanelWindow {
                                             var m = Object.assign({}, root.checkedMonitors);
                                             m[modelData.id] = !m[modelData.id];
                                             root.checkedMonitors = m;
+                                            var cnt = 0;
+                                            for (var k in m) { if (m[k]) cnt++; }
+                                            root.optMultimon = (cnt > 1);
                                         }
                                     }
                                 }
@@ -783,6 +835,53 @@ PanelWindow {
                                     Switch { checked: root.optFullscreen; onToggled: root.optFullscreen = checked }
                                 }
                             }
+
+                            // Escalar al redimensionar Switch
+                            Rectangle {
+                                Layout.fillWidth: true
+                                height: 44
+                                radius: 4
+                                color: root.colCard
+                                border.color: root.colBorder
+                                opacity: root.optMultimon ? 0.4 : 1.0
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 12
+                                    anchors.rightMargin: 12
+                                    spacing: 10
+                                    Text { text: "󰖲"; font.pixelSize: 15; color: root.colAccent }
+                                    Text {
+                                        text: root.optMultimon ? "Escalar (Solo 1 pantalla)" : "Escalar al redimensionar"
+                                        color: root.colFg
+                                        font.pixelSize: 12
+                                        Layout.fillWidth: true
+                                        elide: Text.ElideNone
+                                    }
+                                    Switch {
+                                        checked: !root.optMultimon && root.optSmartSizing
+                                        enabled: !root.optMultimon
+                                        onToggled: root.optSmartSizing = checked
+                                    }
+                                }
+                            }
+
+                            // Multi-Monitor Switch
+                            Rectangle {
+                                Layout.fillWidth: true
+                                height: 44
+                                radius: 4
+                                color: root.colCard
+                                border.color: root.colBorder
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 12
+                                    anchors.rightMargin: 12
+                                    spacing: 10
+                                    Text { text: "󰍹"; font.pixelSize: 15; color: root.colAccent }
+                                    Text { text: "Multi-Monitor"; color: root.colFg; font.pixelSize: 12; Layout.fillWidth: true; elide: Text.ElideNone }
+                                    Switch { checked: root.optMultimon; onToggled: root.toggleMultimon(checked) }
+                                }
+                            }
                         }
                     }
 
@@ -854,7 +953,60 @@ PanelWindow {
                         }
                     }
 
-                    Item { Layout.fillHeight: true }
+                    // Separator
+                    Rectangle {
+                        Layout.fillWidth: true
+                        height: 1
+                        color: root.colBorder
+                    }
+
+                    // Extra Arguments (Volatile)
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        Text {
+                            text: "ARGUMENTOS EXTRA (VOLÁTIL)"
+                            font.pixelSize: 11
+                            font.bold: true
+                            color: root.colMuted
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            height: 36
+                            radius: 4
+                            color: root.colCard
+                            border.color: extraArgsInput.activeFocus ? root.colAccent : root.colBorder
+                            border.width: 1
+
+                            TextInput {
+                                id: extraArgsInput
+                                anchors.fill: parent
+                                anchors.leftMargin: 10
+                                anchors.rightMargin: 10
+                                verticalAlignment: TextInput.AlignVCenter
+                                color: root.colFg
+                                font.pixelSize: 12
+                                selectByMouse: true
+                                clip: true
+                                text: root.optExtraArgs
+                                onTextChanged: root.optExtraArgs = text
+
+                                Text {
+                                    anchors.fill: parent
+                                    verticalAlignment: Text.AlignVCenter
+                                    text: "ej: /multimon:force /bpp:24"
+                                    color: root.colMuted
+                                    font.pixelSize: 12
+                                    visible: !extraArgsInput.text && !extraArgsInput.activeFocus
+                                }
+                            }
+                        }
+                    }
+
+                    Item { Layout.preferredHeight: 10 }
+                    }
                 }
             }
 

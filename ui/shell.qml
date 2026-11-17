@@ -39,6 +39,13 @@ PanelWindow {
     // Data models
     property var profiles: []
     property var monitors: []
+    // monitor-layout-menu S9 (PR3-QS): per-output backend modes delivered
+    // by the engine in the data JSON —
+    //   { "<output-id>": { "current": "<WxH@Hz>"|null,
+    //                      "modes":    ["<WxH@Hz>", ...] } }
+    // (engine lib get_output_modes_json; the modes are the backend's OWN
+    // reported modes, never invented; `current` is marked so the picker
+    // can highlight it in place).
     property int selectedProfileIndex: 0
 
     // Connection settings state
@@ -53,6 +60,12 @@ PanelWindow {
     property string optClient: "x11"
     property bool optFullscreen: true
     property string optExtraArgs: ""
+
+    // S9 output-mode state: per-output backend modes + overlay state + the
+    // visible inline warning for a failed resolution change (rc≠0).
+    property var outputModes: ({})
+    property bool mapExpanded: false
+    property string modeSetWarning: ""
 
     // Delete confirmation state
     property string profileToDelete: ""
@@ -92,6 +105,9 @@ PanelWindow {
                     }
                     root.checkedMonitors = m;
                 }
+                if (json.modes) {
+                    root.outputModes = json.modes;
+                }
             } catch (e) {
                 console.log("Error parsing RDP data JSON: " + e);
             }
@@ -120,6 +136,55 @@ PanelWindow {
             }
             root.checkedMonitors = m;
         }
+    }
+
+    // S9: map rectangle click = THE selection toggle (the PANTALLAS ACTIVAS
+    // chips were removed; the map is the selection control). Same toggle
+    // semantics the chips had, INCLUDING the auto-derivation
+    // optMultimon = (cnt > 1) — moved here from the chips handler.
+    function toggleMonitorSelection(monId) {
+        if (!monId) return;
+        var m = Object.assign({}, root.checkedMonitors);
+        m[monId] = !m[monId];
+        root.checkedMonitors = m;
+        var cnt = 0;
+        for (var k in m) { if (m[k]) cnt++; }
+        root.optMultimon = (cnt > 1);
+    }
+
+    // S9: index of the current mode within an output's modes list (picker
+    // highlight). Callers pass the already-looked-up entry as `entry` so
+    // the calling binding stays reactive to root.outputModes reassignment
+    // (function calls in bindings do not track dependencies by themselves).
+    function currentModeIndexFor(outputId, modesList, entry) {
+        var e = entry || (outputId && root.outputModes[outputId]) || null;
+        if (!e || !e.current || !modesList) return -1;
+        for (var i = 0; i < modesList.length; i++) {
+            if (modesList[i] === e.current) return i;
+        }
+        return -1;
+    }
+
+    // S9: apply a mode change through the ONE backend-agnostic engine
+    // action (rdp-connect --set-monitor-mode — see setModeProc for the
+    // engine-path resolution).
+    function setMonitorMode(outputId, mode) {
+        if (!outputId || !mode) return;
+        root.modeSetWarning = "";
+        setModeProc.targetOutput = outputId;
+        setModeProc.targetMode = mode;
+        setModeProc.running = true;
+    }
+
+    // S9: mark the picked mode current IN PLACE on success (reactive
+    // reassignment of the outputModes object — the picker highlight and
+    // the map resolution labels follow).
+    function markModeCurrent(outputId, mode) {
+        var e = root.outputModes[outputId];
+        if (!e) return;
+        var updated = Object.assign({}, root.outputModes);
+        updated[outputId] = { current: mode, modes: e.modes };
+        root.outputModes = updated;
     }
 
     function doConnect() {
@@ -313,6 +378,28 @@ PanelWindow {
 
     Process {
         id: saveProfileProc
+    }
+
+    Process {
+        id: setModeProc
+        // S9 resolution change (see root.setMonitorMode). Spawn argv uses
+        // the plain "rdp-connect" name — the SAME engine-path resolution
+        // every Process in this selector already uses (deleteProfileProc /
+        // saveProfileProc): the name is PATH/env-resolved, because
+        // Quickshell inherits the environment the engine was launched
+        // with, and the engine is only reachable with ~/.local/bin on
+        // PATH (the install requirement that also gates launching this
+        // selector).
+        property string targetOutput: ""
+        property string targetMode: ""
+        command: ["rdp-connect", "--set-monitor-mode", targetOutput, targetMode]
+        onExited: {
+            if (exitCode !== 0) {
+                root.modeSetWarning = "No se pudo cambiar la resolución de '" + targetOutput + "' — el modo anterior se mantiene.";
+            } else {
+                root.markModeCurrent(targetOutput, targetMode);
+            }
+        }
     }
 
     // Key handlers
@@ -631,158 +718,12 @@ PanelWindow {
                         width: rightScroll.availableWidth - 4
                         spacing: 14
 
-                    // Monitors section
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        spacing: 8
-
-                        Text {
-                            text: "PANTALLAS ACTIVAS"
-                            font.pixelSize: 11
-                            font.bold: true
-                            color: root.colMuted
-                        }
-
-                        // Disposition Map — VISUAL-ONLY (S8): draws the REAL
-                        // WM disposition from the canonical logical geometry
-                        // (x, y, w, h) of root.monitors. NO click control —
-                        // selection stays on the chips below.
-                        Rectangle {
-                            id: monitorMap
-                            Layout.fillWidth: true
-                            visible: monitorMap.mapValid
-                            Layout.preferredHeight: monitorMap.mapValid ? monitorMap.drawH + 2 * monitorMap.pad : 0
-                            radius: 4
-                            color: "transparent"
-
-                            // Bounding box over all monitors in canonical
-                            // logical coords; entries with missing/invalid
-                            // coords are skipped (defensive).
-                            property var geom: {
-                                var mons = root.monitors;
-                                var minX = 0, minY = 0, maxX = 0, maxY = 0;
-                                var first = true;
-                                for (var i = 0; i < mons.length; i++) {
-                                    var mo = mons[i];
-                                    if (!mo || typeof mo.x !== "number" || typeof mo.y !== "number"
-                                            || typeof mo.w !== "number" || typeof mo.h !== "number"
-                                            || mo.w <= 0 || mo.h <= 0) {
-                                        continue;
-                                    }
-                                    if (first) {
-                                        minX = mo.x; minY = mo.y;
-                                        maxX = mo.x + mo.w; maxY = mo.y + mo.h;
-                                        first = false;
-                                    } else {
-                                        if (mo.x < minX) minX = mo.x;
-                                        if (mo.y < minY) minY = mo.y;
-                                        if (mo.x + mo.w > maxX) maxX = mo.x + mo.w;
-                                        if (mo.y + mo.h > maxY) maxY = mo.y + mo.h;
-                                    }
-                                }
-                                return { valid: !first, minX: minX, minY: minY,
-                                         maxX: maxX, maxY: maxY,
-                                         tw: maxX - minX, th: maxY - minY };
-                            }
-                            readonly property bool mapValid: geom.valid
-                            // Padding around the drawn boxes (px).
-                            readonly property int pad: 6
-                            // Cap so a tall/odd layout cannot blow the menu.
-                            readonly property int mapMaxH: 110
-                            // Aspect-preserving scale-to-fit into the width.
-                            readonly property real drawScale: mapValid && geom.tw > 0 && geom.th > 0
-                                    ? Math.min((width - 2 * pad) / geom.tw, mapMaxH / geom.th) : 0
-                            readonly property real drawH: mapValid ? geom.th * drawScale : 0
-                            // Center horizontally, pad below the top edge.
-                            readonly property real offX: (width - geom.tw * drawScale) / 2 - geom.minX * drawScale
-                            readonly property real offY: pad - geom.minY * drawScale
-
-                            Repeater {
-                                model: root.monitors
-                                delegate: Rectangle {
-                                    property var mo: modelData || null
-                                    property bool moValid: mo !== null
-                                            && typeof mo.x === "number" && typeof mo.y === "number"
-                                            && typeof mo.w === "number" && typeof mo.h === "number"
-                                            && mo.w > 0 && mo.h > 0
-                                    property bool moChecked: mo !== null && !!root.checkedMonitors[mo.id]
-                                    visible: moValid
-                                    x: moValid ? monitorMap.offX + (mo.x - monitorMap.geom.minX) * monitorMap.drawScale : 0
-                                    y: moValid ? monitorMap.offY + (mo.y - monitorMap.geom.minY) * monitorMap.drawScale : 0
-                                    width: moValid ? Math.max(10, mo.w * monitorMap.drawScale) : 0
-                                    height: moValid ? Math.max(10, mo.h * monitorMap.drawScale) : 0
-                                    radius: 4
-                                    color: moChecked ? "#23332f" : root.colCard
-                                    border.color: moChecked ? root.colAccent : root.colBorder
-                                    border.width: moChecked ? 2 : 1
-
-                                    Text {
-                                        anchors.fill: parent
-                                        anchors.margins: 4
-                                        verticalAlignment: Text.AlignVCenter
-                                        horizontalAlignment: Text.AlignHCenter
-                                        text: parent.moValid
-                                                ? (parent.moChecked ? "✓ " : "") + (parent.mo.desc || parent.mo.id || "")
-                                                : ""
-                                        font.pixelSize: 10
-                                        color: parent.moChecked ? root.colAccent : root.colMuted
-                                        elide: Text.ElideRight
-                                        clip: true
-                                    }
-                                }
-                            }
-                        }
-                        // END MONITOR MAP (visual-only — S8)
-
-                        Flow {
-                            Layout.fillWidth: true
-                            spacing: 8
-
-                            Repeater {
-                                model: root.monitors
-                                delegate: Rectangle {
-                                    id: monChip
-                                    width: monText.implicitWidth + 24
-                                    height: 32
-                                    radius: 4
-                                    property bool isChecked: !!root.checkedMonitors[modelData.id]
-                                    color: isChecked ? root.colAccent : root.colCard
-                                    border.color: isChecked ? root.colAccent : root.colBorder
-                                    border.width: 1
-
-                                    Text {
-                                        id: monText
-                                        anchors.centerIn: parent
-                                        text: (monChip.isChecked ? "✓ " : "") + (modelData.desc || modelData.id)
-                                        font.pixelSize: 11
-                                        font.bold: monChip.isChecked
-                                        color: monChip.isChecked ? "#000000" : root.colFg
-                                        elide: Text.ElideMiddle
-                                    }
-
-                                    MouseArea {
-                                        anchors.fill: parent
-                                        onClicked: {
-                                            var m = Object.assign({}, root.checkedMonitors);
-                                            m[modelData.id] = !m[modelData.id];
-                                            root.checkedMonitors = m;
-                                            var cnt = 0;
-                                            for (var k in m) { if (m[k]) cnt++; }
-                                            root.optMultimon = (cnt > 1);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Separator
-                    Rectangle {
-                        Layout.fillWidth: true
-                        height: 1
-                        color: root.colBorder
-                    }
-
+                    // S9 (PR3-QS): the PANTALLAS ACTIVAS chips and the
+                    // in-layout map were REMOVED from the layout flow —
+                    // the map is THE selection control now (click = toggle)
+                    // and lives in the always-collapsed card overlay below
+                    // (mapOverlay), which never pushes the modal layout.
+                    // The device toggles section below stays untouched.
                     // Toggles section
                     ColumnLayout {
                         Layout.fillWidth: true
@@ -1154,6 +1095,270 @@ PanelWindow {
                 }
             }
         }
+
+        // BEGIN MONITOR OVERLAY (S9) — monitor-layout-menu PR3-QS
+        // Always-visible overlay on the card (S9: "que quede siempre
+        // solapado y se expanda al precionar"). ANCHORED to mainCard — NOT
+        // a child of the layout flow — so the collapsed one-line bar never
+        // pushes the modal layout (fixed height when collapsed); expanding
+        // floats the full map + the per-output resolution pickers OVER the
+        // right panel (z above the panel, below the delete modal).
+        Rectangle {
+            id: mapOverlay
+            anchors.top: mainCard.top
+            anchors.topMargin: 96
+            anchors.right: mainCard.right
+            anchors.rightMargin: 24
+            width: Math.min(506, mainCard.width - 2 * 24)
+            height: root.mapExpanded
+                    ? Math.min(mapOverlayCol.implicitHeight + 16, 470)
+                    : 34
+            visible: root.monitors.length > 0
+            z: 50
+            radius: 4
+            color: root.colCard
+            border.color: root.mapExpanded ? root.colBorderActive : root.colBorder
+            border.width: 1
+            clip: true
+
+            // One-line summary (collapsed header), reactive to selection
+            // changes: "PANTALLAS: N · M seleccionadas".
+            readonly property string mapSummaryText: {
+                var n = root.monitors ? root.monitors.length : 0;
+                var sel = 0;
+                for (var k in root.checkedMonitors) {
+                    if (root.checkedMonitors[k]) sel++;
+                }
+                return "PANTALLAS: " + n + " · " + sel + " seleccionadas";
+            }
+
+            // Solid background: clicks on the panel itself must not fall
+            // through to the card beneath.
+            MouseArea {
+                anchors.fill: parent
+                onClicked: {}
+            }
+
+            ColumnLayout {
+                id: mapOverlayCol
+                anchors.fill: parent
+                anchors.margins: 8
+                spacing: 8
+
+                // Compact header — always visible; pressing toggles expand.
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: mapOverlay.mapSummaryText
+                        font.pixelSize: 11
+                        font.bold: true
+                        color: root.colMuted
+                        elide: Text.ElideRight
+                    }
+
+                    Text {
+                        text: root.mapExpanded ? "▾" : "▸"
+                        font.pixelSize: 12
+                        color: root.colAccent
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.mapExpanded = !root.mapExpanded
+                    }
+                }
+
+                // Disposition Map — THE selection control (S9, supersedes
+                // the S8 visual-only aspect for the map): draws the REAL WM
+                // disposition from the canonical logical geometry (x, y,
+                // w, h) of root.monitors; clicking a rectangle toggles that
+                // monitor (the PANTALLAS ACTIVAS chips are REMOVED — the
+                // device toggles stay). Each rectangle shows its resolution.
+                Rectangle {
+                    id: monitorMap
+                    Layout.fillWidth: true
+                    visible: monitorMap.mapValid
+                    Layout.preferredHeight: monitorMap.mapValid ? monitorMap.drawH + 2 * monitorMap.pad : 0
+                    radius: 4
+                    color: "transparent"
+
+                    // Bounding box over all monitors in canonical
+                    // logical coords; entries with missing/invalid
+                    // coords are skipped (defensive).
+                    property var geom: {
+                        var mons = root.monitors;
+                        var minX = 0, minY = 0, maxX = 0, maxY = 0;
+                        var first = true;
+                        for (var i = 0; i < mons.length; i++) {
+                            var mo = mons[i];
+                            if (!mo || typeof mo.x !== "number" || typeof mo.y !== "number"
+                                    || typeof mo.w !== "number" || typeof mo.h !== "number"
+                                    || mo.w <= 0 || mo.h <= 0) {
+                                continue;
+                            }
+                            if (first) {
+                                minX = mo.x; minY = mo.y;
+                                maxX = mo.x + mo.w; maxY = mo.y + mo.h;
+                                first = false;
+                            } else {
+                                if (mo.x < minX) minX = mo.x;
+                                if (mo.y < minY) minY = mo.y;
+                                if (mo.x + mo.w > maxX) maxX = mo.x + mo.w;
+                                if (mo.y + mo.h > maxY) maxY = mo.y + mo.h;
+                            }
+                        }
+                        return { valid: !first, minX: minX, minY: minY,
+                                 maxX: maxX, maxY: maxY,
+                                 tw: maxX - minX, th: maxY - minY };
+                    }
+                    readonly property bool mapValid: geom.valid
+                    // Padding around the drawn boxes (px).
+                    readonly property int pad: 6
+                    // Cap so a tall/odd layout cannot blow the menu.
+                    readonly property int mapMaxH: 110
+                    // Aspect-preserving scale-to-fit into the width.
+                    readonly property real drawScale: mapValid && geom.tw > 0 && geom.th > 0
+                            ? Math.min((width - 2 * pad) / geom.tw, mapMaxH / geom.th) : 0
+                    readonly property real drawH: mapValid ? geom.th * drawScale : 0
+                    // Center horizontally, pad below the top edge.
+                    readonly property real offX: (width - geom.tw * drawScale) / 2 - geom.minX * drawScale
+                    readonly property real offY: pad - geom.minY * drawScale
+
+                    Repeater {
+                        model: root.monitors
+                        delegate: Rectangle {
+                            id: monRect
+                            property var mo: modelData || null
+                            property bool moValid: mo !== null
+                                    && typeof mo.x === "number" && typeof mo.y === "number"
+                                    && typeof mo.w === "number" && typeof mo.h === "number"
+                                    && mo.w > 0 && mo.h > 0
+                            property bool moChecked: mo !== null && !!root.checkedMonitors[mo.id]
+                            visible: moValid
+                            x: moValid ? monitorMap.offX + (mo.x - monitorMap.geom.minX) * monitorMap.drawScale : 0
+                            y: moValid ? monitorMap.offY + (mo.y - monitorMap.geom.minY) * monitorMap.drawScale : 0
+                            width: moValid ? Math.max(10, mo.w * monitorMap.drawScale) : 0
+                            height: moValid ? Math.max(10, mo.h * monitorMap.drawScale) : 0
+                            radius: 4
+                            color: moChecked ? "#23332f" : root.colCard
+                            border.color: moChecked ? root.colAccent : root.colBorder
+                            border.width: moChecked ? 2 : 1
+
+                            Text {
+                                anchors.fill: parent
+                                anchors.margins: 4
+                                anchors.bottomMargin: 14
+                                verticalAlignment: Text.AlignVCenter
+                                horizontalAlignment: Text.AlignHCenter
+                                text: parent.moValid
+                                        ? (parent.moChecked ? "✓ " : "") + (parent.mo.desc || parent.mo.id || "")
+                                        : ""
+                                font.pixelSize: 10
+                                color: parent.moChecked ? root.colAccent : root.colMuted
+                                elide: Text.ElideRight
+                                clip: true
+                            }
+
+                            // S9: resolution label (WxH) — the output's
+                            // CURRENT backend mode when known, canonical
+                            // logical w×h fallback. Reads root.outputModes
+                            // inline so the label follows a successful
+                            // in-place mode change.
+                            Text {
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.bottom: parent.bottom
+                                anchors.margins: 3
+                                text: {
+                                    if (!parent.moValid) return "";
+                                    var e = root.outputModes[parent.mo.id];
+                                    var cur = (e && e.current) ? String(e.current).split("@")[0] : "";
+                                    return cur || (parent.mo.w + "×" + parent.mo.h);
+                                }
+                                font.pixelSize: 9
+                                color: parent.moChecked ? root.colAccent : root.colMuted
+                                elide: Text.ElideRight
+                                clip: true
+                            }
+
+                            // S9: the map is the selection control —
+                            // clicking the rectangle toggles that monitor
+                            // (same toggle semantics the removed chips had;
+                            // the optMultimon = (cnt > 1) derivation moved
+                            // into root.toggleMonitorSelection).
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: root.toggleMonitorSelection(monRect.mo ? monRect.mo.id : "")
+                            }
+                        }
+                    }
+                }
+                // END MONITOR MAP (S9 — clickable selection control)
+
+                // S9: per-output resolution picker (expanded panel) — the
+                // REAL modes of each backend (data contract `modes`),
+                // current highlighted; picking spawns the ONE
+                // backend-agnostic engine command via setModeProc.
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    visible: monitorMap.mapValid
+                    spacing: 4
+
+                    Repeater {
+                        model: root.monitors
+                        delegate: RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            property var mo: modelData || null
+
+                            Text {
+                                Layout.preferredWidth: 150
+                                text: mo ? (mo.desc || mo.id || "") : ""
+                                font.pixelSize: 10
+                                color: root.colMuted
+                                elide: Text.ElideMiddle
+                            }
+
+                            ComboBox {
+                                id: modeCombo
+                                Layout.fillWidth: true
+                                model: (mo && root.outputModes[mo.id] && root.outputModes[mo.id].modes)
+                                       ? root.outputModes[mo.id].modes : []
+                                enabled: modeCombo.model && modeCombo.model.length > 0
+                                currentIndex: {
+                                    if (!mo || !mo.id) return -1;
+                                    var e = root.outputModes[mo.id];
+                                    return root.currentModeIndexFor(mo.id, modeCombo.model, e);
+                                }
+                                font.pixelSize: 10
+                                onActivated: {
+                                    if (mo && mo.id && modeCombo.model && currentIndex >= 0) {
+                                        root.setMonitorMode(mo.id, modeCombo.model[currentIndex] || currentText);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // S9: visible inline warning when the engine action
+                    // fails (rc≠0) — MSG_MODE_SET_FAILED pair, i18n es/en.
+                    Text {
+                        Layout.fillWidth: true
+                        visible: root.modeSetWarning !== ""
+                        text: root.modeSetWarning
+                        color: "#f38ba8"
+                        font.pixelSize: 10
+                        wrapMode: Text.WordWrap
+                    }
+                }
+            }
+        }
+        // END MONITOR OVERLAY (S9)
 
         // Delete Confirmation Modal Overlay
         Rectangle {

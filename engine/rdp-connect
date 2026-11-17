@@ -133,6 +133,7 @@ ${C_BOLD}Usage:${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--dynamic-resolution${C_R} ${C_KEY}<profile>${C_R} ${C_DIM}No-op (single mode is always dynamic-resolution now)${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--monitors${C_R} ${C_KEY}<n>${C_R} ${C_KEY}<profile>${C_R}     ${C_DIM}Multi/span/expand: use first <n> detected monitors${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--monitor-order${C_R} ${C_KEY}<ids>${C_R} ${C_KEY}<profile>${C_R}  ${C_DIM}Multi/span/expand: monitor IDs in order (or a description substring, e.g. "ASUS", to survive port/id renumbering across reboots)${C_R}
+  ${C_CMD}rdp-connect${C_R} ${C_FLAG}--set-monitor-mode${C_R} ${C_KEY}<pantalla>${C_R} ${C_KEY}<WxH[@Hz]>${C_R} ${C_DIM}Change a monitor's resolution live, no session needed (map panel action)${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--client${C_R} ${C_KEY}<x11|sdl|wayland|ironrdp>${C_R} ${C_KEY}<profile>${C_R}  ${C_DIM}Choose the RDP client binary (FreeRDP3 / IronRDP)${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--extra-args${C_R} ${C_KEY}<args>${C_R} ${C_KEY}<profile>${C_R}  ${C_DIM}Pass volatile extra arguments to RDP client (e.g. "/multimon:force")${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--version${C_R} | ${C_FLAG}-V${C_R}               ${C_DIM}Show version${C_R}
@@ -372,6 +373,41 @@ if [ "${1:-}" == "--expand" ]; then
     echo "rdp-connect --expand: '$EXPAND_PROFILE' -> ${EXPAND_W}x${EXPAND_H} en (${EXPAND_X},${EXPAND_Y})."
     unset _exp_ids _exp_mon EXPAND_W EXPAND_H EXPAND_X EXPAND_Y \
         EXPAND_ANCHOR_ID EXPAND_ANCHOR_X EXPAND_ANCHOR_Y
+    exit 0
+fi
+
+# --- MODO CAMBIO DE RESOLUCIÓN: rdp-connect --set-monitor-mode <pantalla> <WxH>[@<Hz>] ---
+# monitor-layout-menu S9 (PR3-QS): non-interactive single action behind the
+# Quickshell map panel's resolution picker — the QML invokes ONE command
+# regardless of backend. Early-exit style (same family as --log/--expand):
+# it NEVER touches the launch pipeline (and never the password path).
+#
+# Validation runs against the backend's REAL available modes (lib
+# get_output_modes_json + resolve_output_mode): unknown output / unknown
+# mode → distinct stderr error + exit 1 (--expand error style). Apply rides
+# dispatch_set_output_mode — the wrappers absorb compositor failure (the
+# documented-cosmetic class: the compositor itself rejects invalid modes
+# and keeps the previous one; hypr `keyword` and niri's temporary change
+# are not persisted), so a VALID request reports rc 0 with a short stdout
+# confirmation even if the compositor refused it at runtime.
+if [ "${1:-}" == "--set-monitor-mode" ]; then
+    SETMON_OUTPUT="${2:-}"
+    SETMON_MODE="${3:-}"
+    if [ -z "$SETMON_OUTPUT" ] || [ -z "$SETMON_MODE" ]; then
+        echo "Uso: rdp-connect --set-monitor-mode <pantalla> <WxH>[@<Hz>]" >&2
+        exit 1
+    fi
+    _setmon_modes=$(get_output_modes_json)
+    if ! printf '%s' "$_setmon_modes" | jq -e --arg o "$SETMON_OUTPUT" 'has($o)' >/dev/null; then
+        echo "rdp-connect --set-monitor-mode: pantalla desconocida '$SETMON_OUTPUT'." >&2
+        exit 1
+    fi
+    if ! SETMON_RESOLVED=$(resolve_output_mode "$_setmon_modes" "$SETMON_OUTPUT" "$SETMON_MODE"); then
+        echo "rdp-connect --set-monitor-mode: modo desconocido '$SETMON_MODE' para '$SETMON_OUTPUT' (debe ser uno de los modos disponibles de la pantalla)." >&2
+        exit 1
+    fi
+    dispatch_set_output_mode "$SETMON_OUTPUT" "$SETMON_RESOLVED"
+    echo "rdp-connect --set-monitor-mode: '$SETMON_OUTPUT' -> $SETMON_RESOLVED."
     exit 0
 fi
 
@@ -640,10 +676,20 @@ run_quickshell_selector() {
         monitors_json=$(get_monitors_json 2>/dev/null || echo '[]')
     fi
 
+    # monitor-layout-menu S9 (PR3-QS): per-output available modes for the
+    # map panel's resolution picker — { "<output>": { current, modes[] } }
+    # from the backend's own data (lib get_output_modes_json); degraded
+    # none → {} (the QML hides the picker panel on an empty monitor set).
+    local modes_json="{}"
+    if [ "${COMPOSITOR:-}" != "none" ]; then
+        modes_json=$(get_output_modes_json 2>/dev/null || echo '{}')
+    fi
+
     jq -nc \
         --argjson profiles "${profiles_json}" \
         --argjson monitors "${monitors_json}" \
-        '{profiles: $profiles, monitors: $monitors}' > "${data_file}" 2>/dev/null || true
+        --argjson modes "${modes_json}" \
+        '{profiles: $profiles, monitors: $monitors, modes: $modes}' > "${data_file}" 2>/dev/null || true
 
     quickshell -p "${qs_ui}" >/dev/null 2>&1 || true
 

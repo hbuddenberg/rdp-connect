@@ -1350,3 +1350,317 @@ dispatch_move_to_output() {
   esac
   return 0
 }
+
+# -------------------------------------------------------------------------
+# Output MODES layer — monitor-layout-menu PR3-QS (S9, T5b)
+# -------------------------------------------------------------------------
+# Per-output available modes for the pre-connect map panel's resolution
+# picker (spec screen-layout-menu::"Output resolution control (S9)"). The
+# modes MUST come from the backend's own output data (never invented), the
+# applied change is LIVE (the compositor validates and rejects invalid
+# modes), and nothing persists destructively (hypr `keyword` is
+# runtime-only; niri's temporary config change is forgotten on the next
+# config reload — pinned by its own `--help` text).
+#
+# Data contract (pinned by tests/output-mode.bats):
+#   { "<output-id>": { "current": "<WxH@Hz>"|null,
+#                      "modes":    ["<WxH@Hz>", ...] } }
+#   - modes: the backend's verbatim WxH@Hz strings where it reports strings
+#     (hypr availableModes, kde `Modes:` line); niri reports numeric fields,
+#     so the string is composed as WxH@<Hz> with Hz rounded at mHz
+#     precision (60.0 → "60") — the exact token the pinned
+#     `niri msg output <o> mode <MODE>` command accepts.
+#   - current: a string-identical member of `modes` when derivable, so the
+#     QML picker can highlight it (and the map label can show its WxH);
+#     null when not derivable. hypr: WxH-prefix + Hz-numeric match against
+#     availableModes (fallback: first WxH-prefix entry); niri: per-mode
+#     is_current flag; kde: the `*` marker on the Modes line.
+#   - ACTIVE-only (S2): the same exclusion predicate as the monitor
+#     adapters — hypr `.disabled`, kde disabled/mirrored blocks — plus any
+#     output reporting zero modes is absent from the object.
+#   - Degradation: ANY unparsable/failed fetch → `{}` with rc 0, never an
+#     abort (same value-fallback discipline as the monitor adapters).
+
+# _modes_hypr — availableModes from the hypr raw monitors array (S9)
+#
+# Input: `hyprctl monitors -j` (probe cache if warm, else a plain fetch —
+# same cache discipline as _monitors_hypr). hypr reports the current mode
+# as scalar width/height/refreshRate fields, so `current` is derived by
+# matching the WxH-prefix entries of availableModes and picking the one
+# whose Hz is numerically within 0.05 of refreshRate; when no Hz matches
+# (format drift between Hyprland versions), the first WxH-prefix entry is
+# the documented fallback — still a real backend mode, never invented.
+# jq has no printf, so no Hz reformatting happens: the mode strings stay
+# byte-verbatim availableModes entries.
+_modes_hypr() {
+  local raw
+  if [ -n "${_PROBE_JSON_HYPR:-}" ]; then
+    raw="$_PROBE_JSON_HYPR"
+  else
+    raw=$(hyprctl monitors -j 2>/dev/null) || raw=''
+  fi
+  printf '%s' "$raw" | jq -c '
+    [ .[]
+      | select((.disabled // false) | not)
+      | ((.availableModes // []) | map(tostring)) as $am
+      | select(($am | length) > 0)
+      | ( (.width | tostring) + "x" + (.height | tostring) + "@" ) as $prefix
+      | (.refreshRate // 0) as $rr
+      | ( [ $am[]
+            | select(startswith($prefix))
+            | ((split("@")[1] | tonumber?) // -1) as $hz
+            | select((($hz - $rr) < 0.05) and (($rr - $hz) < 0.05)) ][0]
+          // ( [ $am[] | select(startswith($prefix)) ][0] // null ) ) as $cur
+      | { name: .name, current: $cur, modes: $am } ]
+    | map({ (.name): { current: .current, modes: .modes } })
+    | add // {}
+  ' 2>/dev/null || printf '{}'
+}
+
+# _modes_niri — modes composed from the niri numeric mode objects (S9)
+#
+# Input: `niri msg --json outputs` (object keyed by output NAME — probe
+# cache if warm, else a plain fetch). Per-mode fields are width/height
+# (physical px) + refresh_rate (Hz, f64) + is_current/is_preferred flags
+# (niri 25.05+ IPC shape). The set-mode token is composed as WxH@Hz with
+# Hz rounded at mHz precision: niri parses the token, so the formatting
+# only needs to survive a float round-trip — mHz rounding removes the
+# 59.940000534-style noise. Outputs without logical geometry (mirrored
+# detection, same predicate as _monitors_niri) or with zero modes are
+# excluded (nothing to offer the picker).
+_modes_niri() {
+  local out_raw
+  if [ -n "${_PROBE_JSON_NIRI:-}" ]; then
+    out_raw="$_PROBE_JSON_NIRI"
+  else
+    out_raw=$(niri msg --json outputs 2>/dev/null) || out_raw=''
+  fi
+  printf '%s' "$out_raw" | jq -c '
+    [ to_entries[]
+      | select((.value.logical // null) != null)
+      | select(((.value.modes // []) | length) > 0)
+      | ( [ .value.modes[]
+            | ( ((.width | tostring) + "x" + (.height | tostring) + "@"
+                 + (((.refresh_rate * 1000 | round) / 1000) | tostring)) ) as $ms
+            | { m: $ms, cur: (.is_current // false) } ] ) as $rows
+      | { name: .key,
+          current: ( [ $rows[] | select(.cur) ][0].m // null ),
+          modes: [ $rows[].m ] } ]
+    | map({ (.name): { current: .current, modes: .modes } })
+    | add // {}
+  ' 2>/dev/null || printf '{}'
+}
+
+# _modes_kde — modes parsed from the kscreen-doctor `Modes:` line (S9)
+#
+# Input: the DETECTION probe's cached text (_PROBE_TEXT_KDE) or a fresh
+# fetch — `timeout 5 kscreen-doctor -o`, timeout MANDATORY on EVERY
+# kscreen-doctor call (it can hang on a null config). The ANSI strip and
+# the enabled/non-mirrored anchor discipline are identical to
+# _monitors_kde. Each mode token is `idx:WxH@Hz` with `*` (current) and
+# `!` (preferred) markers — the idx prefix and markers are stripped for
+# the contract strings; the idx column is kept in the _KDE_MODE_TSV
+# side-cache because the kde set-mode command needs it
+# (kscreen-doctor output.<name>.mode.<idx>).
+_modes_kde() {
+  local raw rows entry
+  if [ -n "${_PROBE_TEXT_KDE:-}" ]; then
+    raw="$_PROBE_TEXT_KDE"
+  else
+    raw=$(timeout 5 kscreen-doctor -o 2>/dev/null) || raw=''
+  fi
+  # Strip the unconditional ANSI coloring before any anchoring.
+  raw=$(printf '%s' "$raw" | sed $'s/\033\[[0-9;]*m//g') || raw=''
+  # One TSV row per ENABLED, non-mirrored output MODE:
+  #   name <TAB> idx <TAB> WxH@Hz <TAB> iscur(0|1)
+  rows=$(printf '%s' "$raw" | awk '
+    /^Output: / { name=$3; status=$5; repl=0; next }
+    /replication[[:space:]]+source:[0-9]/ {
+      match($0, /source:[0-9]+/)
+      repl = substr($0, RSTART+7, RLENGTH-7) + 0
+      next
+    }
+    /^[[:space:]]*Modes:/ {
+      if (name != "" && status == "enabled" && repl == 0) {
+        line = $0
+        sub(/^[[:space:]]*Modes:[[:space:]]*/, "", line)
+        n = split(line, toks, /[[:space:]]+/)
+        for (i = 1; i <= n; i++) {
+          t = toks[i]
+          if (t == "") continue
+          split(t, a, ":")
+          idx = a[1]; m = a[2]
+          if (m == "") continue
+          iscur = (index(t, "*") > 0) ? 1 : 0
+          gsub(/[*!]/, "", m)
+          printf "%s\t%s\t%s\t%d\n", name, idx, m, iscur
+        }
+      }
+      next
+    }
+  ') || rows=''
+  # Side-cache: the idx column the kde set-mode dispatch resolves from
+  # (single parse authority for the kde mode surface).
+  # shellcheck disable=SC2034  # read by dispatch_set_output_mode kde arm
+  _KDE_MODE_TSV="$rows"
+  local -a entries=()
+  while IFS=$'\t' read -r name idx mode iscur; do
+    [ -n "$name" ] || continue
+    # Strings via --arg; the flag via --argjson ONLY after the strict
+    # 0|1 check (parse_env_safe spirit — nothing is ever interpreted as
+    # jq code).
+    case "$iscur" in
+      0|1) : ;;
+      *)   iscur=0 ;;
+    esac
+    entry=$(jq -cn --arg id "$name" --arg mode "$mode" --arg idx "$idx" \
+      --argjson iscur "$iscur" \
+      '{id:$id, idx:$idx, mode:$mode, iscur:$iscur}') || entry=''
+    # if/then/fi (not `[ ] && append`): the loop body must return rc 0
+    # even on the skip path — a trailing rc 1 under set -e would abort the
+    # caller (same trap tests/verbose-mode.bats pins for log_event).
+    if [ -n "$entry" ]; then entries+=("$entry"); fi
+  done <<< "$rows"
+  if [ "${#entries[@]}" -gt 0 ]; then
+    # -s slurps the newline-separated entry rows into ONE array (the
+    # group_by below is per-document; _monitors_kde uses the same -cs form).
+    # iscur arrives as the JSON NUMBER 1/0 (--argjson after the strict
+    # 0|1 case allowlist), so the current-mode select compares against 1.
+    printf '%s\n' "${entries[@]}" | jq -cs '
+      [ group_by(.id)[]
+        | { name: .[0].id,
+            modes: map(.mode),
+            current: ( [ .[] | select(.iscur == 1) ][0].mode // null ) } ]
+      | map({ (.name): { current: .current, modes: .modes } })
+      | add // {}
+    ' 2>/dev/null || printf '{}'
+  else
+    printf '{}'
+  fi
+}
+
+# get_output_modes_json (S9) — ONE per-output modes object, any backend
+#
+# Prints the modes object and caches it in _CANON_MODES (lazy — same D4
+# discipline as _CANON_MONITORS: ≤1 IPC per query type per run).
+# COMPOSITOR='' (unset) behaves as hypr; COMPOSITOR=none → `{}` (degraded
+# mode offers nothing). See the layer header for the full data contract.
+get_output_modes_json() {
+  if [ -n "${_CANON_MODES:-}" ]; then
+    printf '%s' "$_CANON_MODES"
+    return 0
+  fi
+  local out='{}'
+  case "${COMPOSITOR:-}" in
+    niri)    out=$(_modes_niri) || out='{}' ;;
+    kde)     out=$(_modes_kde)  || out='{}' ;;
+    none)    out='{}' ;;
+    ''|hypr) out=$(_modes_hypr) || out='{}' ;;
+    *)       out='{}' ;;
+  esac
+  # Guard the empty capture WITHOUT a nested-brace default: `${out:-{}}`
+  # would terminate the expansion at the first `}` (default `{` + a leaked
+  # literal `}` → `{}}` — malformed JSON).
+  if [ -z "$out" ]; then out='{}'; fi
+  # shellcheck disable=SC2034  # modes cache read on every later call
+  _CANON_MODES="$out"
+  printf '%s' "$_CANON_MODES"
+}
+
+# resolve_output_mode (S9) — pure validation/normalization of a mode pick
+#
+#   $1  the get_output_modes_json object
+#   $2  output id
+#   $3  user-supplied mode token
+#
+# Prints the canonical WxH@Hz string and returns 0 when:
+#   - the token matches a listed mode EXACTLY, or
+#   - the token carries no "@" (WxH-only) and expands to exactly ONE
+#     listed WxH@Hz mode of that output (a second Hz variant makes it
+#     ambiguous → rc 1).
+# Returns 1 (prints nothing) for an unknown output, an unknown token, an
+# ambiguous WxH, or empty args. The lib stays SILENT on failure — the
+# ENGINE owns the user-facing stderr text (mirror of the --expand error
+# style). Pure: no IPC, no globals, no eval; strings travel via --arg and
+# comparisons are jq string ops only.
+resolve_output_mode() {
+  local modes_json="$1" output="$2" mode="$3"
+  [ -n "$modes_json" ] && [ -n "$output" ] && [ -n "$mode" ] || return 1
+  printf '%s' "$modes_json" | jq -re --arg o "$output" --arg m "$mode" '
+    .[$o] as $e
+    | if ($e // null) == null then empty
+      elif (($e.modes // []) | index($m)) != null then $m
+      elif ($m | contains("@")) then empty
+      else ( [ $e.modes[] | select(startswith($m + "@")) ] as $cands
+             | if ($cands | length) == 1 then $cands[0] else empty end )
+      end' 2>/dev/null
+}
+
+# dispatch_set_output_mode (S9) — live per-backend mode change
+#
+#   $1  output id (the canonical/backends' stable selection token)
+#   $2  mode token, canonical WxH[@Hz] (as resolved by resolve_output_mode
+#       on the engine path; a direct caller may pass WxH-only and the kde
+#       arm expands it the same way)
+#
+# Backend argv (all pinned in tests/output-mode.bats; the wrappers carry
+# the documented-cosmetic `|| true` — a compositor that rejects a mode
+# keeps the current one and the caller never aborts):
+#   niri: niri msg output <name> mode <WxH[@Hz]>      (read-only help probe
+#         pinned 2026-11-17: "Usage: niri msg output <OUTPUT> mode <MODE>")
+#   kde:  timeout 5 kscreen-doctor output.<name>.mode.<idx> — idx resolved
+#         from the _KDE_MODE_TSV parse (_modes_kde) by EXACT WxH@Hz match;
+#         timeout MANDATORY on every kscreen-doctor call
+#   hypr: hyprctl keyword monitor <name>,<WxH[@Hz]>,<x>x<y>,<scale> —
+#         position/scale composed from the canonical model (get_monitors_json)
+#         so the mode change preserves the layout the map drew; `keyword`
+#         is runtime-only, never persisted to hypr.conf
+#   none: _dispatch_noop (one WARN, zero IPC, rc 0)
+dispatch_set_output_mode() {
+  local output="$1" mode="$2"
+  case "${COMPOSITOR:-}" in
+    niri)
+      _niri_dispatch msg output "$output" mode "$mode"
+      ;;
+    kde)
+      local _kmodes _kfull _kidx
+      _kmodes=$(get_output_modes_json)
+      if ! _kfull=$(resolve_output_mode "$_kmodes" "$output" "$mode"); then
+        log_event "WARN" "unknown output/mode '${output}' '${mode}' for kscreen-doctor; mode change skipped"
+        return 0
+      fi
+      # Ensure the idx side-cache matches the modes we just resolved from
+      # (re-parse is cache-warm — the probe payload is already in memory).
+      if [ -z "${_KDE_MODE_TSV:-}" ]; then
+        _modes_kde >/dev/null || true
+      fi
+      _kidx=$(printf '%s' "${_KDE_MODE_TSV:-}" | awk -F '\t' -v o="$output" -v m="$_kfull" \
+        '$1 == o && $3 == m { print $2; exit }') || _kidx=''
+      if [ -z "$_kidx" ]; then
+        log_event "WARN" "no kscreen-doctor mode index for output '${output}' mode '${_kfull}'; mode change skipped"
+        return 0
+      fi
+      # Documented-cosmetic dispatch class: kscreen-doctor rejecting the
+      # mode keeps the current one; never aborts the caller.
+      timeout 5 kscreen-doctor "output.${output}.mode.${_kidx}" &>/dev/null || true
+      ;;
+    none)
+      _dispatch_noop
+      ;;
+    ''|hypr)
+      local _hm _hgeom
+      _hm=$(get_monitors_json)
+      _hgeom=$(printf '%s' "$_hm" | jq -re --arg id "$output" '
+        [ .[] | select(.id == $id) ]
+        | if length > 0
+          then "\(.[0].x)x\(.[0].y),\(.[0].scale | tostring)"
+          else empty end' 2>/dev/null) || _hgeom=''
+      if [ -z "$_hgeom" ]; then
+        log_event "WARN" "no canonical geometry for output '${output}'; mode change skipped"
+        return 0
+      fi
+      _hypr_dispatch keyword monitor "${output},${mode},${_hgeom}"
+      ;;
+  esac
+  return 0
+}

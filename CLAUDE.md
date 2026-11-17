@@ -42,4 +42,4 @@ The split exists so the bats suite can source `lib/rdp-common.bash` directly and
 
 ## Distro support
 
-Arch/Fedora/Debian-family are fully supported by the installer (pacman → dnf → apt detection via `/etc/os-release`); Alpine/NixOS/others are rejected with a manual-install pointer. `hyprctl` (Hyprland) is a hard runtime requirement — the installer warns but does not fail if it's missing on Debian (not in Debian main), but the engine's `require_cmd` preflight will refuse to start without it.
+Arch/Fedora/Debian-family are fully supported by the installer (pacman → dnf → apt detection via `/etc/os-release`); Alpine/NixOS/others are rejected with a manual-install pointer. Compositor detection (compositor-aware): the engine probe-decides Hyprland vs Niri vs degraded `none` after `load_language`; the compositor CLI is required ONLY for the detected backend (`require_cmd hyprctl hyprland` / `require_cmd niri niri` conditional), and under `none` the engine still launches (`xfreerdp3 /f`, 100% DPI, no pre-connect menu / workspace pin / expand). The installer warns if neither compositor is found but does not fail.

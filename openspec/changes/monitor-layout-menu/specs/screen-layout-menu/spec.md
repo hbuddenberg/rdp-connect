@@ -61,12 +61,15 @@ position + coordinates; selecting an annotated map line MUST be a no-op (R4).
 - THEN each rectangle exposes exactly one click/toggle handler bound to its monitor id; the PANTALLAS ACTIVAS chips no longer exist; selected state highlights the rectangle reactively
 - AND (structural grep contract in `tests/qs-contract.bats`)
 
-#### Scenario: QS overlay panel stays collapsed and expands on press
+#### Scenario: QS sub-menus share one collapsible pattern
 
-- GIVEN the modal open with the map overlay
-- WHEN the collapsed overlay header is pressed
-- THEN the panel expands showing the full map; pressing again collapses it; the collapsed state stays overlaid (never pushes layout)
-- AND (structural grep contract + live visual verification)
+- GIVEN the modal's sub-menu sections (RESOLUCIONES, DISPOSITIVOS Y
+  REDIRECCIONES, MOTOR RDP, ARGUMENTOS EXTRA)
+- WHEN structural checks scan the QML
+- THEN exactly one collapsible-section component exists; every sub-menu
+  section instantiates it (collapsed by default); the map and the profile
+  list never do
+- AND (structural grep contract in `tests/qs-contract.bats` + live visual verification)
 
 #### Scenario: Fallback lines are annotated and inert
 

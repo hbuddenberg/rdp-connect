@@ -194,3 +194,51 @@ load test_helper
   [ "$status" -eq 0 ] || fail "grep failed"
   [ "$output" != "0" ] || fail "background dispatcher does not move the window to _SINGLE_X/_SINGLE_Y"
 }
+
+@test "engine_hypr_ws_pin_byte_parity_under_s7" {
+  # monitor-layout-menu PR3 PRESERVE (R3 byte-parity risk): the S7 niri
+  # placement branch must NOT touch the hypr path — under hypr (and under
+  # niri with no selected output) the dispatcher still pins the workspace
+  # via dispatch_move_to_ws "$_EFF_WS" (hypr token = target monitor's
+  # ws_ref / PREFERRED_WS) with its existing INFO line, followed by the
+  # existing focus sequence. The byte-identical movetoworkspacesilent
+  # argv itself stays locked by compositor-backends.bats golden captures.
+  local engine="${REPO_ROOT}/engine/rdp-connect"
+  [ -f "$engine" ] || fail "engine missing at $engine"
+  # Three surviving pin sites, all pre-S7 (byte-parity): the hypr arm, the
+  # niri no-selection fallback, and the hypr single settle-retry re-pin
+  # (retry loop — no log line there). The two log-bearing sites keep the
+  # wrapper call + its INFO line; dispatch_focus still follows.
+  run bash -c "grep -vE '^[[:space:]]*#' '$engine' | grep -cF 'dispatch_move_to_ws \"\$_EFF_WS\"'"
+  [ "$output" = "3" ] || fail "expected the ws pin at the hypr arm, the niri no-selection fallback, AND the settle-retry re-pin (found ${output:-none})"
+  run bash -c "grep -vE '^[[:space:]]*#' '$engine' | grep -A2 -F 'dispatch_move_to_ws \"\$_EFF_WS\"'"
+  [ "$status" -eq 0 ] || fail "grep failed"
+  [ "$(printf '%s\n' "$output" | grep -cF 'movida al Workspace')" = "2" ] \
+    || fail "the ws-pin INFO line must survive byte-identically at both pin sites"
+  # The focus sequence still runs after the pin block (line order within
+  # the stripped engine stream: first pin arm < first dispatch_focus).
+  local pin_ln focus_ln
+  pin_ln=$(grep -vE '^[[:space:]]*#' "$engine" | grep -n -F -e 'elif [ -n "${_EFF_WS:-}" ]; then' | head -1 | cut -d: -f1)
+  focus_ln=$(grep -vE '^[[:space:]]*#' "$engine" | grep -n -F -e 'dispatch_focus' | head -1 | cut -d: -f1)
+  [ "${pin_ln:-0}" -gt 0 ] && [ "${focus_ln:-0}" -gt "${pin_ln:-0}" ] \
+    || fail "the existing focus sequence must follow the ws pin"
+}
+
+@test "engine_s7_placement_none_guarded" {
+  # monitor-layout-menu PR3 PRESERVE (D9 none-degrade): the dispatcher
+  # subshell — the ONLY home of the new S7 placement sequence — must stay
+  # gated on COMPOSITOR != none, and the S7 site must sit inside it. Under
+  # none: no placement IPC at all, launch proceeds (dispatch-contract
+  # parity, unchanged from the pre-S7 engine).
+  local engine="${REPO_ROOT}/engine/rdp-connect"
+  [ -f "$engine" ] || fail "engine missing at $engine"
+  local subshell_open subshell_close s7_line
+  subshell_open=$(grep -nF 'if [ "${COMPOSITOR:-}" != "none" ]; then' "$engine" | tail -1 | cut -d: -f1)
+  subshell_close=$(grep -nF ') &' "$engine" | tail -1 | cut -d: -f1)
+  s7_line=$(grep -nF 'resolve_trailing_workspace "$_S7_TARGET"' "$engine" | cut -d: -f1)
+  [ -n "$subshell_open" ] && [ -n "$subshell_close" ] \
+    || fail "none-guarded dispatcher subshell not found"
+  [ -n "$s7_line" ] || fail "S7 placement site not found"
+  [ "$subshell_open" -lt "$s7_line" ] && [ "$s7_line" -lt "$subshell_close" ] \
+    || fail "S7 placement must live inside the none-guarded dispatcher subshell (D9)"
+}

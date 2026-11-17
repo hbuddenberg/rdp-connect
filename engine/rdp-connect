@@ -1259,6 +1259,12 @@ fi
 # read lets the monitor block skip /monitors: for SDL — it has its own IDs).
 _eff_client="${_client_override:-${CLIENT:-x11}}"
 MON_FLAGS=()
+# S4/S7 (monitor-layout-menu PR3): selection tokens the background dispatcher
+# consumes for the niri placement guarantee — the resolved single-mode output
+# and the span canvas anchor (min x of the SELECTED subset). Empty unless the
+# mode case below resolves them; only read under the COMPOSITOR=niri guard.
+_SINGLE_OUTPUT_ID=""
+_SPAN_ANCHOR_ID=""
 # _EFF_WS: the workspace the background dispatcher actually moves the window
 # to. Defaults to the profile's static PREFERRED_WS; single mode overrides it
 # below when MONITOR_ID targets a monitor other than wherever PREFERRED_WS
@@ -1323,6 +1329,10 @@ case "${MONITOR_MODE_OVERRIDE:-${MONITOR_MODE:-single}}" in
             # actually succeeds. ws_ref is canonical (hypr: activeWorkspace
             # id, byte-identical; niri: active ws NAME; null-tolerant →
             # PREFERRED_WS passthrough when the output has no active ws).
+            # (S7, monitor-layout-menu PR3: under niri the dispatcher no
+            # longer pins this ws_ref value — it moves to a FRESH trailing
+            # workspace of the selected output instead; ws_ref stays live
+            # for the hypr path, where it IS the placement guarantee.)
             _single_ws=$(printf '%s' "$_single_json" | jq -r '.[0].ws_ref // empty' 2>/dev/null || true)
             [ -n "${_single_ws:-}" ] && _EFF_WS="$_single_ws"
             unset _single_json _single_ws
@@ -1351,6 +1361,11 @@ case "${MONITOR_MODE_OVERRIDE:-${MONITOR_MODE:-single}}" in
                 MON_FLAGS=("/size:${_SINGLE_W}x${_SINGLE_H}" "${fs_flag[@]}" "+dynamic-resolution")
                 log_event "INFO" "Modo single-monitor: MONITOR_ID=${MONITOR_ID} limita el canvas RDP a ${_SINGLE_W}x${_SINGLE_H} (resolución real del monitor sin cambios)."
             fi
+            # S4/S7: persist the SELECTED output (the resolved token — desc
+            # substrings already normalized by resolve_monitor_order) for
+            # the dispatcher's niri placement block, same inheritance
+            # pattern as _SINGLE_X/_SINGLE_Y above.
+            _SINGLE_OUTPUT_ID="$_resolved_id"
             unset _mres_key _mres_val _resolved_id
         fi
         log_event "INFO" "Modo single-monitor (+dynamic-resolution, floating, redimensionable entre monitores)."
@@ -1412,6 +1427,12 @@ case "${MONITOR_MODE_OVERRIDE:-${MONITOR_MODE:-single}}" in
         _SPAN_H=$(printf '%s' "${_span_json:-[]}" | jq '[.[] | .h] | max // empty' 2>/dev/null || true)
         _SPAN_X=$(printf '%s' "${_span_json:-[]}" | jq '[.[].x] | min // 0' 2>/dev/null || echo 0)
         _SPAN_Y=$(printf '%s' "${_span_json:-[]}" | jq '[.[].y] | min // 0' 2>/dev/null || echo 0)
+        # S7 (monitor-layout-menu PR3): span is ONE window over a
+        # multi-output canvas, so the niri trailing-workspace step applies
+        # ONCE, on the canvas ANCHOR output (min x, tiebreak min y — the
+        # same anchor semantics as compute_expand_canvas's EXPAND_ANCHOR_ID),
+        # derived from the SELECTED subset json only (never all detected).
+        _SPAN_ANCHOR_ID=$(printf '%s' "${_span_json:-[]}" | jq -r 'sort_by(.x, .y) | .[0].id // empty' 2>/dev/null || true)
         if [ -n "${_SPAN_W:-}" ] && [ -n "${_SPAN_H:-}" ]; then
             # /size: sets the INITIAL canvas only. +dynamic-resolution (same
             # flag single mode always uses) is what makes xfreerdp3 send a
@@ -1639,7 +1660,46 @@ if [ "${COMPOSITOR:-}" != "none" ]; then
     # Hyprland), so the final movewindowpixel (exact placement) must always
     # run LAST. The wrappers preserve this order 1:1 (hypr argv identical —
     # see compositor-backends.bats for the byte-identical golden capture).
-    if [ -n "${_EFF_WS:-}" ]; then
+    #
+    # S4 + S7 (monitor-layout-menu PR3): under niri, when a selected output
+    # exists, the ws pin is SUPERSEDED by the placement guarantee —
+    #   1. dispatch_move_to_output <selected>   (S4: the monitor the user
+    #      picked; single = the resolved MONITOR_ID, span = the canvas
+    #      anchor min-x output of the SELECTED subset — one window, so the
+    #      S7 step fires ONCE, on the anchor, never per output)
+    #   2. resolve_trailing_workspace → dispatch_move_to_ws <max_idx+1>
+    #      (S7: a FRESH trailing workspace OF that output — live-verified
+    #      2026-11-17, niri 26.04: move-window-to-workspace with max_idx+1
+    #      CREATES it — so the RDP window never lands in a workspace the
+    #      user works in; rc≠0 falls back to the S4 monitor move alone)
+    # then the existing focus sequence, unchanged. Under hypr the classic
+    # ws pin runs BYTE-IDENTICALLY (hypr's own placement guarantee: ws_ref
+    # pin + movewindowpixel/fullscreen reconcile; see the MONITOR_ID block
+    # above); under none this whole subshell is skipped (D9). Multi mode
+    # under niri keeps the legacy pin (no S4 monitor move is wired for
+    # /multimon in this slice).
+    if [ "${COMPOSITOR:-}" = "niri" ]; then
+        case "${_EFF_MODE:-multi}" in
+            single) _S7_TARGET="${_SINGLE_OUTPUT_ID:-}" ;;
+            span)   _S7_TARGET="${_SPAN_ANCHOR_ID:-}" ;;
+            *)      _S7_TARGET="" ;;
+        esac
+        if [ -n "$_S7_TARGET" ]; then
+            dispatch_move_to_output "$_S7_TARGET"
+            log_event "INFO" "Ventana $WM_CLASS movida al monitor $_S7_TARGET." 2>/dev/null || true
+            if _S7_WS=$(resolve_trailing_workspace "$_S7_TARGET"); then
+                dispatch_move_to_ws "$_S7_WS"
+                log_event "INFO" "Ventana $WM_CLASS movida al workspace final de $_S7_TARGET ($_S7_WS)." 2>/dev/null || true
+            else
+                log_event "WARN" "Ventana $WM_CLASS: workspace final de $_S7_TARGET no resuelto; se mantiene en el monitor seleccionado." 2>/dev/null || true
+            fi
+            unset _S7_WS
+        elif [ -n "${_EFF_WS:-}" ]; then
+            dispatch_move_to_ws "$_EFF_WS"
+            log_event "INFO" "Ventana $WM_CLASS movida al Workspace $_EFF_WS." 2>/dev/null || true
+        fi
+        unset _S7_TARGET
+    elif [ -n "${_EFF_WS:-}" ]; then
         dispatch_move_to_ws "$_EFF_WS"
         log_event "INFO" "Ventana $WM_CLASS movida al Workspace $_EFF_WS." 2>/dev/null || true
     fi

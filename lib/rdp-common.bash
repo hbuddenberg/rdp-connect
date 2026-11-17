@@ -1351,6 +1351,47 @@ dispatch_move_to_output() {
   return 0
 }
 
+# resolve_trailing_workspace (S7) — niri trailing-workspace REF for an output
+# -------------------------------------------------------------------------
+# monitor-layout-menu PR3 (S7, T7): under niri the RDP window must land in a
+# FRESH trailing workspace of the selected output, isolated from the
+# user's working workspaces. LIVE-VERIFIED 2026-11-17 (niri 26.04, 8ed0da4,
+# compositor-aware checklist gate): `move-window-to-workspace --window-id
+# <id> <max_idx+1>` CREATES a new workspace at the end of that output
+# (DP-5 idx 1–5 → created idx 6) — so the REF is simply max(idx)+1 of the
+# output's own workspaces, as a STRING token ready for dispatch_move_to_ws.
+#
+#   $1  output id (the canonical niri output NAME, e.g. "DP-5")
+#
+# Prints "<max_idx+1>" and returns 0. Returns 1 (prints nothing) for an
+# empty arg, a failed/unparsable `niri msg --json workspaces`, or an
+# output with zero workspaces — the caller then falls back to the plain
+# dispatch_move_to_output (S4 monitor move alone; never a guessed ws).
+#
+# Niri-only concern, layered like the other backend query helpers
+# (_monitors_niri / _modes_niri: no internal COMPOSITOR guard — the ENGINE
+# calls it only inside its `[ "${COMPOSITOR:-}" = "niri" ]` placement
+# block). Cache-first like the canon/modes layers (`_CANON_WS`): one IPC
+# per query type per run; the raw array is cached verbatim, per-output
+# filtering happens per call in jq (strings via --arg, no eval). The
+# scratchpad row (output:null) can never match a real output name.
+resolve_trailing_workspace() {
+  local output="$1" raw max_idx
+  [ -n "$output" ] || return 1
+  if [ -n "${_CANON_WS:-}" ]; then
+    raw="$_CANON_WS"
+  else
+    raw=$(niri msg --json workspaces 2>/dev/null) || raw=''
+    # shellcheck disable=SC2034  # trailing-ws cache read on every later call
+    _CANON_WS="$raw"
+  fi
+  max_idx=$(printf '%s' "$raw" | jq -r --arg o "$output" '
+    [ .[] | select(((.output // "") == $o) and (.idx != null)) | .idx ]
+    | if length == 0 then empty else max end' 2>/dev/null) || return 1
+  [[ "$max_idx" =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$((max_idx + 1))"
+}
+
 # -------------------------------------------------------------------------
 # Output MODES layer — monitor-layout-menu PR3-QS (S9, T5b)
 # -------------------------------------------------------------------------

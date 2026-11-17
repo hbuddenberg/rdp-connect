@@ -135,3 +135,41 @@ load test_helper
   [ "$status" -eq 0 ] || fail "grep failed"
   [ "$output" -ge 2 ] || fail "expected dispatch_resize at least twice (initial + settle retry), found $output"
 }
+
+@test "span_canvas_uses_selected_subset" {
+  # Spec screen-layout-menu ::"Placement guarantee (S4)" scenario "Span
+  # uses only the selected subset" (monitor-layout-menu T8, PRESERVE pin —
+  # the compositor-aware PR2 migration already filtered; this locks it):
+  # the canvas math MUST consume ONLY the resolved selection — _span_json
+  # is the canonical array FILTERED by the resolved ids (D3 string match
+  # over _span_ids) and every canvas value (W/H/X/Y) plus the S7 anchor
+  # derive from that filtered json, never from the full detected set.
+  local engine="${REPO_ROOT}/engine/rdp-connect"
+  [ -f "$engine" ] || fail "engine missing at $engine"
+  local span_arm
+  span_arm=$(awk '/^    span\)/,/^        ;;/' "$engine")
+  [ -n "$span_arm" ] || fail "span case arm not found"
+  grep -qF -- '--arg ids "$_span_ids"' <<< "$span_arm" \
+    || fail "span subset filter is missing or not keyed on the resolved ids"
+  grep -qF 'index($id | tostring) != null' <<< "$span_arm" \
+    || fail "span subset filter must be the canonical D3 string match"
+  [ "$(grep -cF '"${_span_json:-[]}"' <<< "$span_arm")" -ge 5 ] \
+    || fail "canvas W/H/X/Y (+ S7 anchor) must all derive from the filtered subset json"
+}
+
+@test "span_s7_anchor_derives_from_subset_min_x" {
+  # Spec ::"Niri trailing-workspace placement (S7)" scenario "Span applies
+  # the step once on the anchor output" (T8): the span anchor for the S7
+  # step is the min-x output (tiebreak min y) of the SELECTED subset — the
+  # same anchor semantics as compute_expand_canvas. One window over many
+  # outputs → one anchor → the step fires once (see niri-api.bats).
+  local engine="${REPO_ROOT}/engine/rdp-connect"
+  [ -f "$engine" ] || fail "engine missing at $engine"
+  local span_arm
+  span_arm=$(awk '/^    span\)/,/^        ;;/' "$engine")
+  [ -n "$span_arm" ] || fail "span case arm not found"
+  grep -qF '_SPAN_ANCHOR_ID=$(printf' <<< "$span_arm" \
+    || fail "span mode does not derive the S7 anchor output"
+  grep -qF 'sort_by(.x, .y) | .[0].id' <<< "$span_arm" \
+    || fail "span S7 anchor must be min x, tiebreak min y, from the subset json"
+}

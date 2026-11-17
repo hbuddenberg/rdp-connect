@@ -30,13 +30,25 @@ load test_helper
 setup() {
   # Scrub compositor state (this file runs on a live niri host where
   # NIRI_SOCKET is exported); COMPOSITOR is set per-test explicitly.
-  unset COMPOSITOR _PROBE_JSON_HYPR _PROBE_JSON_NIRI _CANON_MONITORS _WIN_TOKEN
+  unset COMPOSITOR _PROBE_JSON_HYPR _PROBE_JSON_NIRI _CANON_MONITORS _CANON_WS _WIN_TOKEN
   unset NIRI_SOCKET HYPRLAND_INSTANCE_SIGNATURE XDG_CURRENT_DESKTOP
 }
 
 _niri_windows_json() { cat "${TESTS_DIR}/fixtures/compositor/niri-windows.json"; }
 _niri_outputs_json()  { cat "${TESTS_DIR}/fixtures/compositor/niri-outputs.json"; }
 _niri_workspaces_json() { cat "${TESTS_DIR}/fixtures/compositor/niri-workspaces.json"; }
+_niri_ws_dp5_json() {
+  # Live-gate shape (monitor-layout-menu T7, gate 2026-11-17): the selected
+  # output DP-5 holding workspaces idx 1–5 — the exact scenario the S7 spec
+  # pins (move to max_idx+1 = 6 CREATES the fresh trailing workspace).
+  cat <<'EOF'
+[{"id":1,"idx":1,"name":"a","output":"DP-5","is_active":true,"is_focused":true,"active_window_id":11},
+ {"id":2,"idx":2,"name":null,"output":"DP-5","is_active":false,"is_focused":false,"active_window_id":null},
+ {"id":3,"idx":3,"name":"b","output":"DP-5","is_active":false,"is_focused":false,"active_window_id":null},
+ {"id":4,"idx":4,"name":null,"output":"DP-5","is_active":false,"is_focused":false,"active_window_id":null},
+ {"id":5,"idx":5,"name":"c","output":"DP-5","is_active":false,"is_focused":false,"active_window_id":null}]
+EOF
+}
 
 # ============================================================================
 # Dispatch argv capture (spec compositor-backends::niri-contract)
@@ -309,4 +321,155 @@ _niri_workspaces_json() { cat "${TESTS_DIR}/fixtures/compositor/niri-workspaces.
   grep -qF 'focus-workspace "$ws"' "$lib" || fail "workspace move must also focus the target workspace"
   run grep -nE '\beval [^ ]' "$lib"
   [ "$status" -ne 0 ] || fail "eval must never appear in the lib: $output"
+}
+
+# ============================================================================
+# S7 — niri trailing-workspace placement (monitor-layout-menu PR3, T7/T8).
+# Spec: openspec/changes/monitor-layout-menu/specs/screen-layout-menu/spec.md
+#   ::"Placement guarantee (S4)" + ::"Niri trailing-workspace placement (S7)"
+# ============================================================================
+
+@test "resolve_trailing_workspace_returns_max_idx_plus_one" {
+  # Spec S7 scenario "Fresh trailing workspace created": the REF is
+  # max(idx)+1 PER OUTPUT over `niri msg --json workspaces` (live shape
+  # fixture) — the LIVE-VERIFIED semantics (niri 26.04, gate 2026-11-17):
+  # move-window-to-workspace --window-id <id> <max_idx+1> CREATES a fresh
+  # trailing workspace at the end of that output. Fixture maxima:
+  # DP-3 idx 1–5 → 6, DP-8 idx 1–4 → 5, DP-7 idx 1–2 → 3. One query,
+  # per-output filtering (the null-output scratchpad row never leaks in).
+  COMPOSITOR=niri
+  _CANON_WS=""
+  local cnt="${BATS_TEST_TMPDIR}/ipc.cnt" out="${BATS_TEST_TMPDIR}/ref.out"
+  : > "${cnt}"
+  niri() {
+    case "$3" in
+      workspaces) echo x >> "${cnt}"; _niri_workspaces_json ;;
+    esac
+  }
+  # DIRECT calls (stdout redirected, not `run`): the cache variable must
+  # persist in the calling process — one workspaces query TOTAL across the
+  # three per-output reads, same cache-first discipline as the canon/modes
+  # layers (the warm path itself is tripwire-proven in the test below).
+  resolve_trailing_workspace "DP-3" > "${out}"
+  [ "$(cat "${out}")" = "6" ]
+  resolve_trailing_workspace "DP-8" > "${out}"
+  [ "$(cat "${out}")" = "5" ]
+  resolve_trailing_workspace "DP-7" > "${out}"
+  [ "$(cat "${out}")" = "3" ]
+  [ "$(grep -c . "${cnt}")" = "1" ] || fail "expected exactly one workspaces query (cache), got $(grep -c . "${cnt}")"
+}
+
+@test "resolve_trailing_workspace_caches_and_degrades" {
+  # Cache-first like the canon/modes layers: a warm _CANON_WS is answered
+  # with ZERO IPC (tripwire CLI fails hard). Degradation: an output with no
+  # workspaces, a failed/unparsable fetch, or an empty arg → rc≠0 and NO
+  # ref printed (the caller falls back to the plain monitor move, S4-only).
+  COMPOSITOR=niri
+  _CANON_WS='[{"idx":2,"output":"DP-9"},{"idx":7,"output":"DP-9"},{"idx":9,"output":null}]'
+  niri() { return 97; }
+  run resolve_trailing_workspace "DP-9"
+  assert_success
+  [ "$output" = "8" ]
+  run resolve_trailing_workspace "DP-absent"
+  assert_failure
+  [ -z "$output" ]
+  _CANON_WS=""
+  run resolve_trailing_workspace "DP-3"
+  assert_failure
+  [ -z "$output" ]
+  run resolve_trailing_workspace ""
+  assert_failure
+}
+
+@test "trailing_workspace_step_argv" {
+  # Spec S7 scenario "Fresh trailing workspace created" — the exact S7
+  # sequence golden: dispatch_move_to_output (move-window-to-monitor --id)
+  # FIRST, THEN dispatch_move_to_ws with the trailing ref, whose observed
+  # argv is `move-window-to-workspace --window-id <id> 6` (max_idx+1) plus
+  # the focus-workspace the wrapper carries. Two wrapper calls over a DP-5
+  # workspace set idx 1–5 (the live-gate evidence shape).
+  COMPOSITOR=niri
+  WM_CLASS="rdp-test"
+  _WIN_TOKEN=42
+  local cap="${BATS_TEST_TMPDIR}/argv.cap"
+  : > "${cap}"
+  niri() {
+    case "$3" in
+      workspaces) _niri_ws_dp5_json ;;
+      *)          local IFS=$'\037'; printf '%s\n' "$*" >> "${cap}" ;;
+    esac
+  }
+  local trailing
+  trailing=$(resolve_trailing_workspace "DP-5")
+  [ "$trailing" = "6" ]
+  dispatch_move_to_output "DP-5"
+  dispatch_move_to_ws "$trailing"
+  [ "$(grep -c '' "${cap}")" = "3" ]
+  [ "$(sed -n 1p "${cap}")" = $'msg\037action\037move-window-to-monitor\037--id\03742\037DP-5' ]
+  [ "$(sed -n 2p "${cap}")" = $'msg\037action\037move-window-to-workspace\0376\037--window-id\03742' ]
+  [ "$(sed -n 3p "${cap}")" = $'msg\037action\037focus-workspace\0376' ]
+}
+
+@test "engine_single_mode_persists_selected_output_for_s7" {
+  # S4/S7: the placement guarantee is SELECTION-driven. The single case
+  # arm must persist the resolved MONITOR_ID token (_SINGLE_OUTPUT_ID) the
+  # way it already persists _SINGLE_X/_SINGLE_Y for the dispatcher subshell.
+  local engine="${REPO_ROOT}/engine/rdp-connect"
+  [ -f "$engine" ] || fail "engine missing at $engine"
+  local single_arm
+  single_arm=$(awk '/^    single\)/,/^        ;;/' "$engine")
+  [ -n "$single_arm" ] || fail "single case arm not found"
+  grep -qF '_SINGLE_OUTPUT_ID="$_resolved_id"' <<< "$single_arm" \
+    || fail "single mode does not persist the resolved selected output for the S7 step"
+}
+
+@test "engine_single_mode_niri_placement_sequence_structural" {
+  # Spec S4 scenario "Single lands on the selected output" + S7: in the
+  # background dispatcher the ws-pin block must branch under COMPOSITOR=niri
+  # and run the S7 sequence — move to the SELECTED output
+  # (dispatch_move_to_output), then to the fresh trailing workspace
+  # (resolve_trailing_workspace → dispatch_move_to_ws) — while the legacy
+  # pin (dispatch_move_to_ws "$_EFF_WS") survives for hypr and for the
+  # niri no-selection fallback (byte-parity, monitor-layout-menu R3).
+  local engine="${REPO_ROOT}/engine/rdp-connect"
+  [ -f "$engine" ] || fail "engine missing at $engine"
+  local block
+  block=$(awk '/BACKGROUND WINDOW MANAGEMENT/,0' "$engine")
+  [ -n "$block" ] || fail "dispatcher block not found"
+  grep -qF 'dispatch_move_to_output "$_S7_TARGET"' <<< "$block" \
+    || fail "niri placement does not move the window to the selected output (S4)"
+  grep -qF 'resolve_trailing_workspace "$_S7_TARGET"' <<< "$block" \
+    || fail "niri placement does not resolve the trailing workspace (S7)"
+  grep -qF 'dispatch_move_to_ws "$_S7_WS"' <<< "$block" \
+    || fail "niri placement does not dispatch the trailing-workspace move (S7)"
+  grep -qF '_S7_TARGET="${_SINGLE_OUTPUT_ID:-}"' <<< "$block" \
+    || fail "single mode must map the S7 target to the persisted selected output"
+  grep -qF '[ "${COMPOSITOR:-}" = "niri" ]' <<< "$block" \
+    || fail "the S7 placement block is not guarded by the niri backend"
+  grep -qF 'dispatch_move_to_ws "$_EFF_WS"' <<< "$block" \
+    || fail "hypr/legacy ws pin must survive byte-identically"
+  grep -qF 'dispatch_focus' <<< "$block" \
+    || fail "the existing focus sequence must be preserved"
+}
+
+@test "trailing_workspace_once_on_anchor" {
+  # Spec S7 scenario "Span applies the step once on the anchor output":
+  # in span mode there is ONE window over a multi-output canvas, so the
+  # S7 step must fire ONCE, on the canvas anchor output (min x, tiebreak
+  # min y) of the SELECTED subset — never per output. Structural: the span
+  # case derives _SPAN_ANCHOR_ID from the subset json, the dispatcher maps
+  # span → that anchor, and exactly ONE S7 dispatch site exists.
+  local engine="${REPO_ROOT}/engine/rdp-connect"
+  [ -f "$engine" ] || fail "engine missing at $engine"
+  local span_arm
+  span_arm=$(awk '/^    span\)/,/^        ;;/' "$engine")
+  [ -n "$span_arm" ] || fail "span case arm not found"
+  grep -qF '_SPAN_ANCHOR_ID=$(printf' <<< "$span_arm" \
+    || fail "span mode does not derive the S7 anchor output"
+  grep -qF 'sort_by(.x, .y)' <<< "$span_arm" \
+    || fail "span S7 anchor must be min x, tiebreak min y (canvas anchor semantics)"
+  grep -qF '_S7_TARGET="${_SPAN_ANCHOR_ID:-}"' "$engine" \
+    || fail "span under niri must run the S7 step on the canvas anchor"
+  [ "$(grep -vE '^[[:space:]]*#' "$engine" | grep -cF 'resolve_trailing_workspace "$_S7_TARGET"')" = "1" ] \
+    || fail "the S7 dispatch site must exist exactly once (one step, anchor output only)"
 }

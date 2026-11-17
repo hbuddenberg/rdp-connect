@@ -1,0 +1,58 @@
+# Feature: monitor-layout-menu — pantallas activas + disposición visual + apertura garantizada
+
+> Estado: planned (decisiones L2 tomadas; listo para arrancar por T1).
+> Cambio openspec asociado (a crear): `openspec/changes/monitor-layout-menu/`.
+> Base: `compositor-aware` PR1a+PR2 ya en `main` (modelo canónico `get_monitors_json`, wrappers `_hypr_dispatch`/`_niri_dispatch`, detección hypr/niri/none). PR3 de ese cambio sigue pendiente.
+
+## Specs
+
+- S1: "que tenga la posibilidad de tomar hyprland o niri o kde y saber que pantallas tiene disponibles y activas"
+- S2: "no mostrar las pantallas que no estan actias" (sic — activas)
+- S3: "la idea es que muestre como va la dispocicion de las pantallas en el Windows manager/desktopmanager segun corresponda" (sic — disposición)
+- S4: "SIEMRPE debe abrir la ventana o ventanas en la pantalla o pantallas seleccionadas" (sic — SIEMPRE)
+- S5: "esto es lo primero... luego mejoraremos el resto" (este cambio cubre SOLO esto; el resto del menú viene después)
+- S6: "quieor cmabiar un poco la presntacion del menu del la conexion a rdp que se usara" (sic — el blanco es el menú de pre-conexión del engine)
+- S7: "Podemos agregar que ademas en Niri levante en cada pantalla en el workspace al final? cosa de que no de problemas de levantarse en un workspace que no le correspodna" (sic — niri: colocar la ventana en el workspace del final del output seleccionado, aislada de los workspaces donde trabaja el usuario)
+- S8: "Dado que ya identificariamos la multi pantalla segun el menu en el el qml ... mejor quitemos ese boton y en ves de eso, usar el de visualizacion solamente (no tiene control solo vizual)" (sic — quitar el switch "Multi-Monitor" del QML: el modo se deriva de los chips PANTALLAS ACTIVAS (1→single, 2+→multi/span); el mapa de disposición es SOLO visualización, sin control de clic)
+
+## Tasks
+
+| ID | Spec | Tarea | Ruta | Commit |
+|----|------|-------|------|--------|
+| T1 | S6 | Cerrar PR3 de `compositor-aware` (gate expand niri D8 → wire/degradado + checklist E2E + docs + deploy). Prerrequisito: libera los mismos archivos que este feature toca (engine, i18n, docs). | openspec `compositor-aware` PR3 | pendiente |
+| T2 | S1,S2 | Propose del cambio openspec `monitor-layout-menu`: proposal.md + deltas (`compositor-backends` +backend kde + filtro activo + contrato de colocación; nueva capability `screen-layout-menu`). | openspec | ✅ 2026-11-17: proposal (95l) + delta compositor-backends (9 escenarios) + screen-layout-menu (16 escenarios) creados y verificados; sin commit aún (va con el gate del PR slice) |
+| T3 | S1,S2 | ✅ 2026-11-17 (read-only, delegado a gentle-ai-explore, fuentes primarias en invent.kde.org): `kscreen-doctor -j` JSON EXISTE (bug 485146; key-shapes exactas SIN verificar live); formato `-o` verificado desde doctor.cpp — ANSI SIEMPRE embebido (strip obligatorio), disabled outputs SIGUEN apareciendo (geometry no confiable), `replication source:>0` = espejo (skip), `Geometry` ya es LÓGICA post-escala (guardar verbatim, NO recomputar w/h por scale — KWin redondea su modo: 1280x800@0.9 → 1423x889), ws_ref NO disponible vía kscreen-doctor → null → passthrough PREFERRED_WS (precedente existente). Detección: sin socket análogo; probe `timeout 5 kscreen-doctor -j` (timeout OBLIGATORIO — null-config path cuelga), hints KDE_FULL_SESSION non-empty + KDE_SESSION_VERSION solo ordenan. Colocación: script KWin one-shot vía DBus loadScript/run/unloadScript (`workspace.sendClientToScreen(w, screen)` P6; `sendToScreen` P5; match por `resourceClass`, filtrar `desktopWindow`) — kdotool packaging pobre (AUR/Fedora-only), kstart sin --window en P6 (removed), reglas kwinrc flaky = alternativa persistida. Fixtures congelados: tests/fixtures/compositor/kde-outputs-doctor.txt (2 enabled + 1 disabled + scale 1.25 → 1536x960). MVs diferidos: rc/stderr de kscreen-doctor bajo compositores ajenos, key-shapes de -j, casing kwinrc, firma P5 sendToScreen, persistencia de geometry de disabled. | investigación | ✅ |
+| T4 | S1,S2 | Lib: `_monitors_kde` (parse solo outputs activos → modelo canónico), `detect_compositor` agrega probe kde, invariante solo-activos en los 3 backends. RED→GREEN con mocks binarios de `kscreen-doctor`. | lib + tests (PR1) | pendiente |
+| T5 | S3,S6,S8 | PR2a — Mapa Quickshell VISUALIZACIÓN-ONLY (S8: sin control de clic — la selección sigue en los chips PANTALLAS ACTIVAS): componente QML en `ui/shell.qml` que dibuja la disposición REAL (rectángulos escalados desde x,y,w,h canónicos que ya llegan por `/tmp/rdp-data-*.json`), resaltando los chips marcados. S8 además: ELIMINAR el switch "Multi-Monitor" (:868-882); mantener la derivación automática `optMultimon = (cnt > 1)` (:698) que ya existe; el engine NO fuerza multi cuando el result JSON no trae `.multimon` (QS_MULTIMON vacío → sin override — pinear con test de contrato). Consecuencia S8: forzar multi nativo queda solo vía CLI `--multi-mon` (precedencia flag > UI). Verificación: contrato JSON data/result + chequeos estructurales + verificación visual en vivo (NO hay harness de tests QML). | ui/shell.qml + tests contrato (PR2a) | pendiente |
+| T6 | S3,S6 | PR2b — Deploy del QML + fallback: hallazgo 2026-08-20 — el instalador NO despliega `ui/shell.qml` hoy (grep sin matches); el selector QS solo funciona desde el repo. Installer instala `ui/shell.qml` → `~/.config/rdp/ui/` (mode 644) + entrada en manifest + smoke. Anotaciones de disposición (posición relativa + coords) en las líneas del menú fallback wofi/walker (loop `_pm_*`). i18n es/en. | installer + engine + i18n + tests (PR2b) | pendiente |
+| T7 | S4,S7 | Lib: `dispatch_move_to_output` (hypr: `movetoworkspacesilent mon:<name>,window` · niri: `move-window-to-monitor --id <id> <output>` + PASO S7 workspace-final · kde: según T3 o degradado · none: WARN noop). S7 niri — GATE RESUELTO EN VIVO 2026-11-17 (niri 26.04 8ed0da4): `move-window-to-workspace --window-id <id> <max_idx+1>` CREA un workspace nuevo al final del output (DP-5 idx 1-5 → creó idx 6) — comportamiento preferido CONFIRMADO; este build NO tiene `move-window-to-output` (renombrada a `move-window-to-monitor`, flag `--id` para esa acción, `--window-id` para move-window-to-workspace). Pin con argv-capture tests. Wiring post window-poll en modo single. | lib + engine + tests (PR3) | pendiente |
+| T8 | S4 | Span/expand: verificar que el canvas y el dispatcher usan SOLO el subset seleccionado (MONITOR_ORDER) y pinear con tests; gates en vivo niri+hypr. En span niri (ventana única sobre canvas multi-output): el paso S7 workspace-final aplica sobre el output del canvas que ancla la geometría (el de menor x), no sobre cada output — la ventana es una sola. | engine + tests (PR3) | pendiente |
+| T9 | S1-S4 | Cierre: checklist E2E (columnas hypr/niri/kde — kde con gate diferido), README/CLAUDE/tunables/i18n al día, `make ci` + `make install` + `make verify-manifest`, spot-check E2E desplegado. | docs + deploy (PR3 tail) | pendiente |
+
+### Slicing de PRs (presupuesto ~400 líneas)
+
+| PR | Contenido | Est. líneas | Riesgo presupuesto |
+|----|-----------|-------------|--------------------|
+| PR1 | T3+T4 — backend kde + fixtures sintéticos + filtro activos | ~320 | Medio |
+| PR2a | T5 — mapa Quickshell visualización-only + baja del switch Multi-Monitor + contrato JSON | ~330 | Medio |
+| PR2b | T6 — deploy QML (installer+manifest+smoke) + fallback wofi anotado + i18n | ~250 | Bajo-Medio |
+| PR3 | T7+T8+T9 — colocación garantizada + checklist + docs + deploy | ~350 | Medio |
+
+## Riesgos
+
+- R1 (alta): colocación de ventanas en KDE Wayland — el cliente no puede posicionarse; depende de KWin scripting/kdotool. Mitigación: gate en vivo ANTES de wiring (T3), fallback degradado documentado.
+- R2 (media): parse de texto de `kscreen-doctor` frágil entre versiones de Plasma. Mitigación: fixtures congelados + parser defensivo → WARN + degradar (precedente: scale unparsable → 100%).
+- R3 (media): regresión de paridad byte en hypr/niri del menú actual. Mitigación: `precheck-menu.bats`/`hyprland-api.bats` intactos y en verde; argv golden tests.
+- R4 (baja): líneas de mapa ASCII seleccionables por accidente en el loop dmenu. Mitigación: selección de línea de mapa = no-op pineado por test.
+- R5 (media): scale fraccional KDE (conversión física→lógica en el adapter kde, espejo del `/scale` solo-hypr). Resuelto en T3/T4.
+- R6 (media): T6 agrega superficie de delivery nueva (installer despliega QML + manifest). Alta si se rompe: `make smoke` + `verify-manifest` lo cubren.
+- R7 (media): NO existe harness de tests para QML en el repo — el mapa Quickshell se verifica por contrato JSON + chequeos estructurales + verificación visual en vivo; no prometer cobertura bats que no existe.
+
+## Log
+
+- L1 (2026-08-20, pedido original verbatim): "usaremos ODD ... quieor cmabiar un poco la presntacion del menu del la conexion a rdp que se usara... lo primero es cambiar la pantallas activas... quiero que tenga la posibilidad de tomar hyprland o niri o kde y saber que pantallas tiene disponibles y activas no mostrar las pantallas que no estan actias, pero lo imporante es la dispocicion, la idea es que muestre como va la dispocicion de las pantallas en el Windows manager/desktopmanager segun corresponda... de esta forma SIEMRPE debe abrir la ventana o ventanas en la pantalla o pantallas seleccionadas... esto es lo primero... luego mejoraremos el resto... generame un plan"
+- L2 (2026-08-20, decisiones del usuario vía cuestionario): (1) KDE = Plasma Wayland SIN hardware a mano → fixtures sintéticos, gate en vivo diferido como MV; (2) secuenciación: cerrar PR3 de `compositor-aware` PRIMERO (T1); (3) presentación de la disposición: menú gráfico en Quickshell (no ASCII). Consecuencia registrada: T6 descubrió que el instalador no despliega `ui/shell.qml` — el deploy del QML entra en PR2b.
+- L3 (2026-08-20, requerimiento adicional verbatim): "Podemos agregar que ademas en Niri levante en cada pantalla en el workspace al final? cosa de que no de problemas de levantarse en un workspace que no le correspodna..." → S7 agregado; T7/T8 actualizados con paso workspace-final bajo niri (gate en vivo: crear-al-final vs último-existente).
+- L4 (2026-08-20, corrección de alcance verbatim): "Dado que ya identificariamos la multi pantalla segun el menu en el el qml ... mejor quitemos ese boton y en ves de eso, usar el de visualizacion solamente (no tiene control solo vizual)" → S8 agregado; T5 redefinido: mapa = visualización pasiva (la selección queda en los chips), switch Multi-Monitor eliminado, forzar multi queda solo por CLI --multi-mon.
+- L5 (2026-11-17, instrucción de pruebas verbatim): "Implementa, peor si vas a probar, usa SmartBots-Server-01" → implementación autorizada; perfil de pruebas E2E = SmartBots-Server-01 (existe en ~/.config/rdp/profiles/, sesión SDL viva al momento del gate D8; las pruebas E2E la relanzan por diseño del engine).
+- L6 (2026-11-17, hallazgos T3 — investigación KDE, fuentes primarias): (1) parse preferente `timeout 5 kscreen-doctor -j` con fallback texto `-o` (strip ANSI `\[[0-9;]*m`, anclar `^Output: \d+`, capturar enabled/priority/Geometry/Scale/Rotation/replication); (2) modelo: id=nombre output, desc=token tipo (DisplayPort/Panel...), x/y/w/h=Geometry LÓGICA verbatim, scale=Scale, ws_ref=null→PREFERRED_WS passthrough; skip replication source:>0 y disabled; (3) probe: rc=0 + JSON parseable, SIEMPRE con timeout (null-config cuelga); (4) colocación KWin: one-shot script DBus con poll+retry de windowList() por resourceClass → sendClientToScreen; fallback degradado = pantalla activa + WARN; (5) incertidumbres live diferidas como MV (ver fila T3).

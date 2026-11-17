@@ -1,33 +1,48 @@
 #!/usr/bin/env bats
 # tests/qs-contract.bats — Quickshell UI contract (ui/shell.qml) for the
-# monitor-layout-menu change, PR2a (S3, S6, S8) + PR3-QS (S9, T5b).
+# monitor-layout-menu change, PR2a (S3, S6, S8) + PR3-QS (S9, T5b) + T5c
+# (L9 refinement: map inline + unified collapsible system).
 #
 # There is NO QML test harness in this repo (R7): the QS surface is verified
 # by structural greps over ui/shell.qml (READ-ONLY here — this file never
 # edits the QML or the engine), plus an engine contract pin over
-# engine/rdp-connect.
+# engine/rdp-connect, plus a bounded runtime load probe (timeout quickshell
+# -p, parent-authorized) when a live check is needed.
 #
 # Pinned contract:
-#   - Disposition map (S3/S6, rewritten by S9): the map renders the REAL WM
-#     disposition from the canonical logical geometry (x, y, w, h) carried
-#     by root.monitors (bounding box + aspect-preserving fit scale), and is
-#     now THE SELECTION CONTROL: each rectangle carries exactly one click
-#     handler that toggles its monitor id (the PANTALLAS ACTIVAS chips are
-#     REMOVED; the device toggles stay), and each rectangle shows its
-#     resolution (WxH).
-#   - Collapsed overlay (S9): the map lives in a panel anchored OVER the
-#     card ("que quede siempre solapado"), collapsed to a one-line summary
-#     bar by default (fixed height — it never pushes the modal layout) and
-#     expanding on press to show the full map + per-output resolution
-#     pickers.
-#   - Output resolution control (S9): the expanded panel offers each
-#     output's REAL backend modes (engine data contract `modes`), the
-#     current mode highlighted; picking spawns ONE backend-agnostic engine
-#     command — `rdp-connect --set-monitor-mode <output> <WxH[@Hz]>` — via
-#     a Quickshell Process; rc≠0 surfaces as a visible inline warning.
+#   - Disposition map INLINE (S3/S6/S9, T5c/L9-a): the map renders the REAL
+#     WM disposition from the canonical logical geometry (x, y, w, h) of
+#     root.monitors (bounding box + aspect-preserving fit scale) and lives
+#     DIRECTLY in the right-panel layout flow — NOT inside any overlay.
+#     The L7 overlay construct (mapOverlay sibling card, 34px collapsed
+#     bar, chevron, root.mapExpanded) is REMOVED: the user reported the
+#     collapsed bar jutting out misaligned to the LEFT, and decided the
+#     screens must always be visible so the RDP disposition is always
+#     readable. Inline rendering at layout width removes the anchor math
+#     against mainCard entirely.
+#   - Map = THE selection control (S9, preserved): each rectangle carries
+#     exactly one click handler that toggles its monitor id (the PANTALLAS
+#     ACTIVAS chips stay REMOVED), and each rectangle shows its resolution
+#     (WxH). The old collapsed-bar summary line survives as the plain
+#     heading above the inline map ("PANTALLAS: N · M seleccionadas"),
+#     with the empty-monitor-set degrade guard kept.
+#   - Unified collapsible system (L9-b): ONE shared CollapsibleSection
+#     component pattern — a bordered header row (11px bold muted title +
+#     optional muted summary + a chevron that rotates 90° when open) whose
+#     MouseArea toggles `expanded`, and a content column whose `visible`
+#     binds to `section.expanded`. Every sub-menu section uses it and
+#     ships COLLAPSED by default: RESOLUCIONES, DISPOSITIVOS Y
+#     REDIRECCIONES, MOTOR RDP (CLIENTE), ARGUMENTOS EXTRA (VOLÁTIL). The
+#     PROFILE LIST and the monitor map are NOT collapsible (L9).
+#   - Output resolution control (S9, preserved): the RESOLUCIONES
+#     collapsible offers each output's REAL backend modes (engine data
+#     contract `modes`), the current mode highlighted; picking spawns ONE
+#     backend-agnostic engine command — `rdp-connect --set-monitor-mode
+#     <output> <WxH[@Hz]>` — via a Quickshell Process; rc≠0 surfaces as a
+#     visible inline warning.
 #   - Multi-Monitor switch REMOVED (S8, preserved): the literal switch
 #     (label "Multi-Monitor" + its Switch) is gone; `optMultimon` survives
-#     ONLY as an auto-derived property ((cnt > 1), now inside the map's
+#     ONLY as an auto-derived property ((cnt > 1), inside the map's
 #     toggle handler, seeded by selectProfile) and still feeds the result
 #     JSON (`multimon: root.optMultimon`) and the smart-sizing gating.
 #   - Engine contract (S8, preserve — green at HEAD): QS_MULTIMON is assigned
@@ -51,10 +66,25 @@ _map_block() {
     awk '/id: monitorMap/,/END MONITOR MAP/' "$QML"
 }
 
-# Slice the always-collapsed overlay panel (S9): from its marker-comment
-# header to the trailing marker.
-_overlay_block() {
-    awk '/BEGIN MONITOR OVERLAY/,/END MONITOR OVERLAY/' "$QML"
+# Slice the inline map SECTION (L9-a): plain heading + the map, wrapped in
+# its marker comments.
+_map_section_block() {
+    awk '/BEGIN MONITOR MAP SECTION/,/END MONITOR MAP SECTION/' "$QML"
+}
+
+# Slice the shared collapsible-section component (L9-b): from its marker
+# header to its trailing marker.
+_collapsible_component_block() {
+    awk '/BEGIN COLLAPSIBLE SECTION COMPONENT/,/END COLLAPSIBLE SECTION COMPONENT/' "$QML"
+}
+
+# Slice the RESOLUCIONES / DISPOSITIVOS collapsible instances (L9-b).
+_resoluciones_block() {
+    awk '/BEGIN RESOLUCIONES SECTION/,/END RESOLUCIONES SECTION/' "$QML"
+}
+
+_dispositivos_block() {
+    awk '/BEGIN DISPOSITIVOS SECTION/,/END DISPOSITIVOS SECTION/' "$QML"
 }
 
 @test "qs_data_and_result_contract_shape_is_intact" {
@@ -96,6 +126,32 @@ _overlay_block() {
     grep -qF 'root.optMultimon = (p.multimon === 1' "$QML" || fail "profile-seeded optMultimon derivation missing"
     # Smart-sizing gating on the (auto-derived) value is untouched.
     grep -qF 'enabled: !root.optMultimon' "$QML" || fail "smart-sizing gating on optMultimon missing"
+}
+
+@test "qs_map_is_inline_no_overlay_remnants" {
+    # T5c/L9-a: the overlay construct is gone ENTIRELY — the map lives
+    # inline in the layout flow (always visible; renders at layout width).
+    [ -f "$QML" ] || fail "ui/shell.qml missing"
+    local n
+    n=$(grep -cF 'mapOverlay' "$QML" || true)
+    [ "$n" = "0" ] || fail "mapOverlay construct still present ($n matches)"
+    n=$(grep -cF 'mapExpanded' "$QML" || true)
+    [ "$n" = "0" ] || fail "mapExpanded overlay state still present ($n matches)"
+    n=$(grep -cF 'BEGIN MONITOR OVERLAY' "$QML" || true)
+    [ "$n" = "0" ] || fail "overlay marker still present ($n matches)"
+    # The overlay-only anchors/z constructs are gone (no anchor math
+    # against mainCard, no floating sibling layer).
+    n=$(grep -cF 'anchors.top: mainCard' "$QML" || true)
+    [ "$n" = "0" ] || fail "overlay anchor math against mainCard still present ($n matches)"
+    n=$(grep -cF 'z: 50' "$QML" || true)
+    [ "$n" = "0" ] || fail "overlay z layer still present ($n matches)"
+    # The map component itself is a LAYOUT child (Layout.fillWidth) — not
+    # an anchored sibling.
+    local block
+    block="$(_map_block)"
+    [ -n "$block" ] || fail "monitor map block not sliceable (id: monitorMap … END MONITOR MAP)"
+    grep -qF 'Layout.fillWidth: true' <<< "$block" \
+        || fail "map is not a layout-managed child (no Layout.fillWidth on monitorMap)"
 }
 
 @test "qs_disposition_map_exists_and_renders_canonical_geometry" {
@@ -141,7 +197,7 @@ _overlay_block() {
     [ "$n" = "0" ] || fail "PANTALLAS ACTIVAS chips header still rendered ($n matches)"
     n=$(grep -cF 'monChip' "$QML" || true)
     [ "$n" = "0" ] || fail "chip delegate (monChip) still present ($n matches)"
-    # The device toggles section STAYS (only the chips were removed).
+    # The device toggles section STAYS (as a collapsible — L9-b).
     grep -qF 'DISPOSITIVOS Y REDIRECCIONES' "$QML" \
         || fail "device toggles section missing (must stay)"
 }
@@ -161,55 +217,102 @@ _overlay_block() {
     grep -qF 'font.pixelSize: 9' <<< "$block" || fail "resolution label has no small font"
 }
 
-@test "qs_overlay_stays_collapsed_and_expands_on_press" {
-    # S9: "que quede siempre solapado y se expanda al precionar" — the map
-    # lives in an overlay that is ALWAYS present as a compact bar and
-    # expands on press; the collapsed state never pushes the modal layout.
+@test "qs_map_section_is_inline_heading_with_empty_guard" {
+    # T5c/L9-a: the old collapsed-bar summary line is now the PLAIN heading
+    # above the inline map; the whole section is NOT collapsible and hides
+    # under an empty monitor set (degraded COMPOSITOR=none).
     [ -f "$QML" ] || fail "ui/shell.qml missing"
     local block
-    block="$(_overlay_block)"
-    [ -n "$block" ] || fail "overlay block not sliceable (BEGIN … END MONITOR OVERLAY)"
-    # ANCHORED to the card (a sibling of the layout flow) — the collapsed
-    # bar cannot push the modal layout.
-    grep -qF 'anchors.top: mainCard.top' <<< "$block" \
-        || fail "overlay is not anchored to the card top (would push layout)"
-    grep -qF 'anchors.right: mainCard.right' <<< "$block" \
-        || fail "overlay is not anchored to the card right"
-    grep -qF 'z: 50' <<< "$block" || fail "overlay has no explicit z (must float over the panel content)"
-    # Collapsed = FIXED height (34px bar); expanded grows to the content.
-    grep -qF 'height: root.mapExpanded' <<< "$block" \
-        || fail "overlay height is not bound to the expand state"
-    grep -qF ': 34' <<< "$block" || fail "collapsed overlay has no fixed bar height (34px)"
-    # Pressing the header toggles expand.
-    grep -qF 'root.mapExpanded = !root.mapExpanded' <<< "$block" \
-        || fail "overlay header press does not toggle the expand state"
-    # Collapsed shows the one-line summary "PANTALLAS: N · M seleccionadas".
-    grep -qF 'PANTALLAS: ' <<< "$block" || fail "collapsed summary line missing"
-    grep -qF 'seleccionadas' <<< "$block" || fail "selection count missing from the collapsed summary"
-    # Under an empty monitor set (degraded COMPOSITOR=none) the overlay is
-    # hidden — nothing to select, nothing to set.
+    block="$(_map_section_block)"
+    [ -n "$block" ] || fail "map section block not sliceable (BEGIN … END MONITOR MAP SECTION)"
+    # Plain heading with the summary text (PANTALLAS-style muted header).
+    grep -qF 'PANTALLAS: ' <<< "$block" || fail "map heading text missing"
+    grep -qF 'seleccionadas' <<< "$block" || fail "selection count missing from the map heading"
+    grep -qF 'font.pixelSize: 11' <<< "$block" \
+        || fail "map heading is not the 11px muted section-header style"
+    # Empty-monitor-set degrade guard kept on the inline section.
     grep -qF 'visible: root.monitors.length > 0' <<< "$block" \
-        || fail "overlay has no empty-monitor-set guard"
+        || fail "map section has no empty-monitor-set guard"
+    # NOT collapsible: no shared-pattern instance inside the map section.
+    local n_inst
+    n_inst=$(grep -cF 'CollapsibleSection {' <<< "$block" || true)
+    [ "$n_inst" = "0" ] \
+        || fail "map section must NOT be collapsible (L9: screens always visible; found $n_inst instances)"
 }
 
-@test "qs_mode_picker_invokes_engine_set_monitor_mode" {
-    # S9: per-output resolution picker inside the expanded panel — REAL
-    # backend modes (data contract `modes`), current highlighted; picking
-    # spawns the ONE backend-agnostic engine command via a Quickshell
-    # Process; rc≠0 → visible inline warning.
+@test "qs_collapsible_pattern_is_one_shared_component" {
+    # T5c/L9-b: ONE reusable collapsible-section pattern — every sub-menu
+    # uses the same component, same header language, same default.
+    [ -f "$QML" ] || fail "ui/shell.qml missing"
+    local n block
+    # Declared exactly once.
+    n=$(grep -cF 'component CollapsibleSection' "$QML" || true)
+    [ "$n" = "1" ] || fail "CollapsibleSection component declared $n times (want exactly 1)"
+    block="$(_collapsible_component_block)"
+    [ -n "$block" ] || fail "collapsible component block not sliceable (BEGIN … END COLLAPSIBLE SECTION COMPONENT)"
+    # Collapsed by default (documented in the QML comment above the
+    # declaration): the state property defaults to false.
+    grep -qF 'property bool expanded: false' <<< "$block" \
+        || fail "collapsible sections do not default to collapsed"
+    # Header row: 11px bold muted title (same style family as the map
+    # heading) + optional muted summary.
+    grep -qF 'property string title: ""' <<< "$block" || fail "collapsible header has no title property"
+    grep -qF 'property string summary: ""' <<< "$block" || fail "collapsible header has no optional summary property"
+    grep -qF 'font.pixelSize: 11' <<< "$block" || fail "collapsible title is not the 11px header style"
+    grep -qF 'font.bold: true' <<< "$block" || fail "collapsible title is not bold"
+    # Chevron rotates on state (90° when open) — same glyph, rotation only.
+    grep -qF 'rotation: section.expanded ? 90 : 0' <<< "$block" \
+        || fail "collapsible chevron does not rotate on state"
+    # Header MouseArea toggles the state (anchors live INSIDE the header
+    # Rectangle — never on a layout-managed item; the pattern places the
+    # MouseArea as a child of the header Rectangle).
+    grep -qF 'section.expanded = !section.expanded' <<< "$block" \
+        || fail "collapsible header press does not toggle the section state"
+    # Content column visibility binds to the state.
+    grep -qF 'visible: section.expanded' <<< "$block" \
+        || fail "collapsible content visibility is not bound to the section state"
+    # Exactly the four documented sub-menu sections use the pattern (the
+    # declaration line is 'component CollapsibleSection: …' — no brace —
+    # so only instances match).
+    n=$(grep -cF 'CollapsibleSection {' "$QML" || true)
+    [ "$n" = "4" ] || fail "expected 4 collapsible sections, found $n (want RESOLUCIONES, DISPOSITIVOS, MOTOR RDP, ARGUMENTOS EXTRA)"
+}
+
+@test "qs_collapsible_sections_resoluciones_and_dispositivos" {
+    # T5c/L9-b: the two named sub-menu sections are collapsible instances —
+    # RESOLUCIONES (mode pickers + the setModeProc wiring) and DISPOSITIVOS
+    # Y REDIRECCIONES (device toggles) — collapsed by default.
     [ -f "$QML" ] || fail "ui/shell.qml missing"
     local block
-    block="$(_overlay_block)"
-    [ -n "$block" ] || fail "overlay block not sliceable (BEGIN … END MONITOR OVERLAY)"
-    # Picker per output over the backend's own modes (never invented).
-    grep -qF 'ComboBox' <<< "$block" || fail "no mode picker (ComboBox) in the expanded panel"
+    block="$(_resoluciones_block)"
+    [ -n "$block" ] || fail "RESOLUCIONES section block not sliceable (BEGIN … END RESOLUCIONES SECTION)"
+    grep -qF 'title: "RESOLUCIONES"' <<< "$block" || fail "RESOLUCIONES is not a collapsible section"
+    grep -qF 'visible: root.monitors.length > 0' <<< "$block" \
+        || fail "RESOLUCIONES has no empty-monitor-set guard"
+    # The per-output mode pickers live INSIDE the RESOLUCIONES section.
+    grep -qF 'ComboBox' <<< "$block" || fail "mode picker (ComboBox) missing from RESOLUCIONES"
     grep -qF 'root.outputModes[mo.id]' <<< "$block" \
         || fail "mode picker does not read the per-output backend modes"
     grep -qF 'root.currentModeIndexFor' <<< "$block" \
         || fail "mode picker does not highlight the current mode"
-    # Picking spawns the engine action.
     grep -qF 'root.setMonitorMode' <<< "$block" \
         || fail "picker selection does not invoke root.setMonitorMode"
+    # DISPOSITIVOS Y REDIRECCIONES — the device toggles, bindings intact.
+    block="$(_dispositivos_block)"
+    [ -n "$block" ] || fail "DISPOSITIVOS section block not sliceable (BEGIN … END DISPOSITIVOS SECTION)"
+    grep -qF 'title: "DISPOSITIVOS Y REDIRECCIONES"' <<< "$block" \
+        || fail "DISPOSITIVOS Y REDIRECCIONES is not a collapsible section"
+    grep -qF 'GridLayout' <<< "$block" || fail "device toggles grid missing from DISPOSITIVOS"
+    grep -qF 'root.optAudio' <<< "$block" || fail "audio toggle binding missing from DISPOSITIVOS"
+    grep -qF 'Switch' <<< "$block" || fail "device switches missing from DISPOSITIVOS"
+}
+
+@test "qs_mode_picker_invokes_engine_set_monitor_mode" {
+    # S9: picking a mode spawns the ONE backend-agnostic engine command via
+    # a Quickshell Process; rc≠0 → visible inline warning. (The picker UI
+    # itself is pinned inside RESOLUCIONES above; this test pins the spawn
+    # contract, which lives at root level.)
+    [ -f "$QML" ] || fail "ui/shell.qml missing"
     # Quickshell.Io Process spawn of the backend-agnostic engine command;
     # the spawn argv uses the plain PATH/env-resolved "rdp-connect" name —
     # the SAME engine-path resolution the selector's other Process spawns
@@ -228,7 +331,8 @@ _overlay_block() {
 }
 
 @test "engine_qs_multimon_only_consumed_when_nonempty" {
-    # S8 engine contract — PRESERVE test, green at HEAD.
+    # S8 engine contract — PRESERVE test, green at HEAD (byte-identical to
+    # the pre-T5c pin).
     [ -f "$ENGINE" ] || fail "engine/rdp-connect missing"
     # QS_MULTIMON is ASSIGNED in exactly two places: the empty init and the
     # result-JSON read. Everywhere else it is only READ via "${QS_MULTIMON:-}",

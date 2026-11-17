@@ -1420,14 +1420,25 @@ _modes_hypr() {
 # _modes_niri — modes composed from the niri numeric mode objects (S9)
 #
 # Input: `niri msg --json outputs` (object keyed by output NAME — probe
-# cache if warm, else a plain fetch). Per-mode fields are width/height
-# (physical px) + refresh_rate (Hz, f64) + is_current/is_preferred flags
-# (niri 25.05+ IPC shape). The set-mode token is composed as WxH@Hz with
-# Hz rounded at mHz precision: niri parses the token, so the formatting
-# only needs to survive a float round-trip — mHz rounding removes the
-# 59.940000534-style noise. Outputs without logical geometry (mirrored
-# detection, same predicate as _monitors_niri) or with zero modes are
-# excluded (nothing to offer the picker).
+# cache if warm, else a plain fetch). Shape handling (L9-d, live-capture
+# verified on niri 26.04 2026-11-17, READ-ONLY query):
+#   - CURRENT MARKING IS INDEX-ONLY: niri 26.04 carries a TOP-LEVEL
+#     `current_mode: <index>` per output and the modes array has NO
+#     is_current flag (the ≤25.x per-mode flag is gone from the IPC).
+#     The current mode token is modes[current_mode]; a null/absent or
+#     out-of-range index degrades to null (modes still offered, no
+#     highlight) — guarded because 0 is a valid index.
+#   - refresh_rate units: 26.04 reports an INTEGER in mHz (60000 = 60 Hz);
+#     ≤25.x reported Hz f64 (60.0). Both compose identically: values
+#     ≥1000 are already mHz → divided by 1000; smaller values are Hz f64
+#     → scaled by 1000 and rounded (no real mode reaches 1000 Hz, so the
+#     threshold is unambiguous). The set-mode token is composed as WxH@Hz
+#     with Hz at mHz precision: niri parses the token, so the formatting
+#     only needs to survive a float round-trip — mHz rounding removes the
+#     59.940000534-style noise.
+# Outputs without logical geometry (mirrored detection, same predicate as
+# _monitors_niri) or with zero modes are excluded (nothing to offer the
+# picker).
 _modes_niri() {
   local out_raw
   if [ -n "${_PROBE_JSON_NIRI:-}" ]; then
@@ -1441,11 +1452,15 @@ _modes_niri() {
       | select(((.value.modes // []) | length) > 0)
       | ( [ .value.modes[]
             | ( ((.width | tostring) + "x" + (.height | tostring) + "@"
-                 + (((.refresh_rate * 1000 | round) / 1000) | tostring)) ) as $ms
-            | { m: $ms, cur: (.is_current // false) } ] ) as $rows
+                 + ( .refresh_rate as $r
+                     | (((if $r >= 1000 then $r else $r * 1000 end)
+                          | round) / 1000) | tostring )) ) ] ) as $toks
       | { name: .key,
-          current: ( [ $rows[] | select(.cur) ][0].m // null ),
-          modes: [ $rows[].m ] } ]
+          current: ( (.value.current_mode // null) as $cm
+                     | if ($cm | type) == "number" and $cm >= 0
+                          and $cm < ($toks | length)
+                       then $toks[$cm] else null end ),
+          modes: $toks } ]
     | map({ (.name): { current: .current, modes: .modes } })
     | add // {}
   ' 2>/dev/null || printf '{}'

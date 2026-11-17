@@ -35,11 +35,19 @@
 #   - modes are the backend's OWN reported modes, verbatim WxH@Hz strings
 #     where the backend reports strings (hypr availableModes, kde Modes:
 #     line); niri reports numeric fields, so the string is composed as
-#     WxH@<Hz> with Hz rounded at mHz precision (60.0 → "60").
+#     WxH@<Hz> with Hz rounded at mHz precision (60 → "60"). niri 26.04
+#     reports refresh_rate as an INTEGER in mHz (e.g. 60000); older niri
+#     (≤25.x) reported Hz f64 (e.g. 60.0) — both compose identically
+#     (values ≥1000 are already mHz → divided by 1000; smaller values are
+#     Hz f64 → scaled+rounded).
 #   - `current` is a member of `modes` when derivable (hypr: WxH-prefix +
 #     Hz-numeric match against availableModes, falling back to the first
-#     WxH-prefix match; niri: per-mode is_current flag; kde: the `*`
-#     marker), else null.
+#     WxH-prefix match; niri 26.04: the TOP-LEVEL per-output `current_mode`
+#     INDEX into the modes array — the modes array itself carries NO
+#     is_current flag (L9-d, live-capture verified); kde: the `*` marker),
+#     else null. niri current marking is INDEX-ONLY: an absent/null or
+#     out-of-range index (e.g. a legacy ≤25.x payload) yields null — the
+#     modes are still offered, only the picker highlight is lost.
 #   - ACTIVE-only (S2): outputs excluded by the same predicate as the
 #     monitor adapters (hypr disabled, kde disabled/mirrored) or without
 #     modes are absent from the object.
@@ -51,6 +59,13 @@
 # mutated), so this suite uses COPY-variant fixtures that add them:
 #   hypr-monitors-modes.json, niri-outputs-modes.json.
 # The kde text fixtures already carry the `Modes:` line and are used as-is.
+# niri-outputs-modes.json mirrors the REAL niri 26.04 IPC shape (live
+# capture 2026-11-17, read-only `niri msg --json outputs`): top-level
+# `current_mode` index per output, modes array with width/height/
+# refresh_rate(mHz int)/is_preferred and NO is_current, plus the new
+# physical_size/is_custom_mode/vrr_* fields; the DP-7 zero-modes edge case
+# (and its absent current_mode) is kept synthetic — it is what the fixture
+# exists to cover.
 
 load test_helper
 
@@ -147,12 +162,43 @@ FAKE_EOF
     [ "$output" = '["1920x1080@60","1280x720@59.94"]' ]
     run jq -rc '.["DP-8"].modes' <<< "$modes_json"
     [ "$output" = '["2560x1440@165","2560x1440@119.999"]' ]
-    # Current marked via the per-mode is_current flag, string-identical to
-    # a modes entry (picker highlight compares strings).
+    # Current marked via the TOP-LEVEL current_mode INDEX (L9-d: this niri
+    # 26.04 carries NO per-mode is_current — the flag is gone from the IPC),
+    # string-identical to a modes entry (picker highlight compares strings).
+    # DP-3: current_mode 0 (first mode).
     run jq -r '.["DP-3"].current' <<< "$modes_json"
     [ "$output" = "1920x1080@60" ]
+    # DP-8: current_mode 1 — a NON-ZERO index whose mode is not the
+    # preferred one (mirrors the live capture: DP-2/DP-4 report preferred
+    # mode 0 with current_mode 2).
     run jq -r '.["DP-8"].current' <<< "$modes_json"
-    [ "$output" = "2560x1440@165" ]
+    [ "$output" = "2560x1440@119.999" ]
+}
+
+@test "modes_niri_legacy_hz_f64_shape_still_composes" {
+    # Older niri (≤25.x IPC): refresh_rate as Hz f64 + per-mode is_current,
+    # NO top-level current_mode. Modes must still compose (unit tolerance:
+    # f64 < 1000 → Hz → scaled+rounded), but current marking is INDEX-ONLY
+    # (L9-d) → null on this shape: the picker keeps its mode list and loses
+    # only the highlight.
+    COMPOSITOR=niri
+    _PROBE_JSON_NIRI='{ "DP-1": {
+      "name": "DP-1", "make": "Dell Inc.", "model": "DELL U2417H", "serial": "X",
+      "modes": [
+        { "width": 1920, "height": 1080, "refresh_rate": 60.0, "is_preferred": true, "is_current": true },
+        { "width": 1280, "height": 720, "refresh_rate": 59.94, "is_preferred": false, "is_current": false }
+      ],
+      "logical": { "x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 1.0, "transform": "Normal" }
+    } }'
+    run get_output_modes_json
+    assert_success
+    local modes_json="$output"   # each run below would clobber $output
+    run jq -rc '.["DP-1"].modes' <<< "$modes_json"
+    [ "$output" = '["1920x1080@60","1280x720@59.94"]' ]
+    # Index-only marking: no current_mode on a legacy payload → null
+    # (the old is_current scan is gone — directed by L9-d).
+    run jq -r '.["DP-1"].current' <<< "$modes_json"
+    [ "$output" = "null" ]
 }
 
 @test "modes_kde_parses_frozen_modes_line_with_current_marker" {

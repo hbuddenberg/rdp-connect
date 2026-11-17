@@ -21,13 +21,13 @@ convertirse a coordenadas locales del monitor ancla (`local = global - anchor.lo
 
 | Ítem | niri | hyprland |
 |------|------|----------|
-| 1. conexión perfil real (`SmartBots-Server-01`) | pendiente (relanzamiento — no invasivo no ejecutado aún) | pendiente |
+| 1. conexión perfil real (`SmartBots-Server-01`) | **VERIFICADO VIVO 2026-11-17 (deployed)** — peer-replace, preflight TCP 3389, `/from-stdin:force`, ventana mapeada; relanzado 3× (incl. restauración final) | pendiente (requiere session-toggle — decisión del usuario) |
 | 2. canvas por modo | **verificado vivo** — `--expand --monitor-order DP-5`: canvas 2560x1440 @1920,0, ancla DP-5, colocación local (0,26 clamped) | pendiente |
-| 3. PREFERRED_WS pin | **verificado por observación** — ventana viva en workspace nombrado `escritorio-remoto` (DP-5) antes y después de las ops | pendiente |
-| 4. DPI flags | pendiente | pendiente |
+| 3. PREFERRED_WS pin | **VERIFICADO VIVO** — pin ejecuta con la semántica PR2-niri ratificada: ws nombrado ACTIVO del output ("terminal" al lanzar hoy; "escritorio-remoto" en la sesión previa). Nota: el feature `monitor-layout-menu` S7 del usuario (workspace nuevo al final) supersedera esta preferencia | pendiente |
+| 4. DPI flags | **verificado (camino scale=1 vivo)** — sin `/scale-desktop` en argv (correcto: outputs a scale 1.0); el camino >100% sigue cubierto por fixtures unitarios (no hay display escalado en vivo) | pendiente |
 | 5. expand o expand degradado | **VERIFICADO VIVO 2026-11-17** — `--expand SmartBots-Server-01 --monitor-order DP-5` rc=0: tiled→floating 2560x1440 @(0,26), ws conservado; todo el camino nuevo ejercitado (find_window · resolve_order token niri · compute_expand_canvas · move-to-monitor --id · resize · move local) | pendiente |
-| 6. cleanup sin huérfanos | pendiente (con item 1) | pendiente |
-| none-mode (`/f` @100%) | pendiente | pendiente |
+| 6. cleanup sin huérfanos | **VERIFICADO VIVO** — SIGTERM al engine → EXIT trap → ventana muerta, SDL teardown completo (tardó >5s, sin huérfano persistente), Ti_Partner intacto; peer-handling reemplaza sesiones sin dejar restos | pendiente |
+| none-mode (`/f` @100%) | **VERIFICADO VIVO** — sin sockets de compositor: `Modo none (sin compositor): /f, DPI 100%.` + WARN scale missing → 100%; launch sin pin/menú; reemplazada limpiamente por la restauración posterior (peer-handling) | pendiente |
 
 Perfil de pruebas designado por el usuario: **SmartBots-Server-01** (sesión SDL viva al momento
 del gate — las pruebas E2E la relanzan; el engine mata el peer para relanzar por diseño).

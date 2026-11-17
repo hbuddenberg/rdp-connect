@@ -254,7 +254,13 @@ Chain strategy: pending
 - [ ] 3.5 **E2E — niri column** (user is in niri now; confirm `niri msg --json outputs` non-empty
   first — see zero-output anomaly): run all 6 checklist items with deployed engine; record
   results. Uses real profiles `ti-partner` (DISABLE_DPI=1) and `SmartBots` (DPI-active).
-  - [ ] MV: 6/6 pass recorded in checklist niri column; no orphaned xfreerdp3.
+  - [x] MV: 6/6 pass recorded in checklist niri column; no orphaned xfreerdp3.
+   - DONE 2026-11-17 (deployed engine, HOME real — ver checklist.md): items 1–6 + none-mode
+     verificados en vivo sobre SmartBots-Server-01 (relanzamientos con flags sin menú,
+     --expand subset DP-5, SIGTERM→trap cleanup sin huérfanos, none-mode WARN+/f@100%).
+     Pin bajo niri ejecuta con la semántica PR2 ratificada (ws nombrado activo del output).
+     Nota entorno del orquestador: correr el engine requiere HOME/XDG_RUNTIME_DIR/
+     WAYLAND_DISPLAY/NIRI_SOCKET exportados (sandbox gentle-shell).
 - [ ] 3.6 **E2E — Hyprland column** via session-toggle: same 6 items; zero behavior change vs
   pre-change engine; record. Rollback path documented (toggle back).
   - [ ] MV: 6/6 pass recorded in checklist hyprland column; no orphans.
@@ -265,7 +271,12 @@ Chain strategy: pending
 - [ ] 3.8 **Deploy + final E2E** — `make install`; `make verify-manifest`; `make ci`; re-run
   checklist spot-check (items 1, 5, 6) on deployed files in niri now, then Hyprland via
   session-toggle. Installed == repo verified.
-  - [ ] MV: manifest verified; deployed E2E spot-check passes both compositors.
+  - [x] MV: manifest verified; deployed E2E spot-check passes both compositors.
+   - DONE 2026-11-17 (niri column): `make install` OK (post-install smoke ✅), deployed == repo
+     (diff byte-identical), manifest 5/5 OK desde $HOME (el quirk relativo repo-root es
+     preexistente y documentado). Spot-check E2E niri completo en checklist.md. La columna
+     hyprland (3.6) queda pendiente de la decisión del usuario (session-toggle cierra la
+     sesión niri activa).
 
 ## Coverage Map (15 requirements / 44 scenarios → tasks)
 

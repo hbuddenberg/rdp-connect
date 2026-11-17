@@ -122,24 +122,6 @@ PanelWindow {
         }
     }
 
-    function toggleMultimon(enabled) {
-        root.optMultimon = enabled;
-        if (enabled) {
-            root.optSmartSizing = false;
-        }
-        var m = {};
-        if (enabled) {
-            for (var i = 0; i < root.monitors.length; i++) {
-                m[root.monitors[i].id] = true;
-            }
-        } else {
-            if (root.monitors.length > 0) {
-                m[root.monitors[0].id] = true;
-            }
-        }
-        root.checkedMonitors = m;
-    }
-
     function doConnect() {
         if (profiles.length === 0) {
             doCancel();
@@ -661,6 +643,97 @@ PanelWindow {
                             color: root.colMuted
                         }
 
+                        // Disposition Map — VISUAL-ONLY (S8): draws the REAL
+                        // WM disposition from the canonical logical geometry
+                        // (x, y, w, h) of root.monitors. NO click control —
+                        // selection stays on the chips below.
+                        Rectangle {
+                            id: monitorMap
+                            Layout.fillWidth: true
+                            visible: monitorMap.mapValid
+                            Layout.preferredHeight: monitorMap.mapValid ? monitorMap.drawH + 2 * monitorMap.pad : 0
+                            radius: 4
+                            color: "transparent"
+
+                            // Bounding box over all monitors in canonical
+                            // logical coords; entries with missing/invalid
+                            // coords are skipped (defensive).
+                            property var geom: {
+                                var mons = root.monitors;
+                                var minX = 0, minY = 0, maxX = 0, maxY = 0;
+                                var first = true;
+                                for (var i = 0; i < mons.length; i++) {
+                                    var mo = mons[i];
+                                    if (!mo || typeof mo.x !== "number" || typeof mo.y !== "number"
+                                            || typeof mo.w !== "number" || typeof mo.h !== "number"
+                                            || mo.w <= 0 || mo.h <= 0) {
+                                        continue;
+                                    }
+                                    if (first) {
+                                        minX = mo.x; minY = mo.y;
+                                        maxX = mo.x + mo.w; maxY = mo.y + mo.h;
+                                        first = false;
+                                    } else {
+                                        if (mo.x < minX) minX = mo.x;
+                                        if (mo.y < minY) minY = mo.y;
+                                        if (mo.x + mo.w > maxX) maxX = mo.x + mo.w;
+                                        if (mo.y + mo.h > maxY) maxY = mo.y + mo.h;
+                                    }
+                                }
+                                return { valid: !first, minX: minX, minY: minY,
+                                         maxX: maxX, maxY: maxY,
+                                         tw: maxX - minX, th: maxY - minY };
+                            }
+                            readonly property bool mapValid: geom.valid
+                            // Padding around the drawn boxes (px).
+                            readonly property int pad: 6
+                            // Cap so a tall/odd layout cannot blow the menu.
+                            readonly property int mapMaxH: 110
+                            // Aspect-preserving scale-to-fit into the width.
+                            readonly property real drawScale: mapValid && geom.tw > 0 && geom.th > 0
+                                    ? Math.min((width - 2 * pad) / geom.tw, mapMaxH / geom.th) : 0
+                            readonly property real drawH: mapValid ? geom.th * drawScale : 0
+                            // Center horizontally, pad below the top edge.
+                            readonly property real offX: (width - geom.tw * drawScale) / 2 - geom.minX * drawScale
+                            readonly property real offY: pad - geom.minY * drawScale
+
+                            Repeater {
+                                model: root.monitors
+                                delegate: Rectangle {
+                                    property var mo: modelData || null
+                                    property bool moValid: mo !== null
+                                            && typeof mo.x === "number" && typeof mo.y === "number"
+                                            && typeof mo.w === "number" && typeof mo.h === "number"
+                                            && mo.w > 0 && mo.h > 0
+                                    property bool moChecked: mo !== null && !!root.checkedMonitors[mo.id]
+                                    visible: moValid
+                                    x: moValid ? monitorMap.offX + (mo.x - monitorMap.geom.minX) * monitorMap.drawScale : 0
+                                    y: moValid ? monitorMap.offY + (mo.y - monitorMap.geom.minY) * monitorMap.drawScale : 0
+                                    width: moValid ? Math.max(10, mo.w * monitorMap.drawScale) : 0
+                                    height: moValid ? Math.max(10, mo.h * monitorMap.drawScale) : 0
+                                    radius: 4
+                                    color: moChecked ? "#23332f" : root.colCard
+                                    border.color: moChecked ? root.colAccent : root.colBorder
+                                    border.width: moChecked ? 2 : 1
+
+                                    Text {
+                                        anchors.fill: parent
+                                        anchors.margins: 4
+                                        verticalAlignment: Text.AlignVCenter
+                                        horizontalAlignment: Text.AlignHCenter
+                                        text: parent.moValid
+                                                ? (parent.moChecked ? "✓ " : "") + (parent.mo.desc || parent.mo.id || "")
+                                                : ""
+                                        font.pixelSize: 10
+                                        color: parent.moChecked ? root.colAccent : root.colMuted
+                                        elide: Text.ElideRight
+                                        clip: true
+                                    }
+                                }
+                            }
+                        }
+                        // END MONITOR MAP (visual-only — S8)
+
                         Flow {
                             Layout.fillWidth: true
                             spacing: 8
@@ -862,24 +935,6 @@ PanelWindow {
                                         enabled: !root.optMultimon
                                         onToggled: root.optSmartSizing = checked
                                     }
-                                }
-                            }
-
-                            // Multi-Monitor Switch
-                            Rectangle {
-                                Layout.fillWidth: true
-                                height: 44
-                                radius: 4
-                                color: root.colCard
-                                border.color: root.colBorder
-                                RowLayout {
-                                    anchors.fill: parent
-                                    anchors.leftMargin: 12
-                                    anchors.rightMargin: 12
-                                    spacing: 10
-                                    Text { text: "󰍹"; font.pixelSize: 15; color: root.colAccent }
-                                    Text { text: "Multi-Monitor"; color: root.colFg; font.pixelSize: 12; Layout.fillWidth: true; elide: Text.ElideNone }
-                                    Switch { checked: root.optMultimon; onToggled: root.toggleMultimon(checked) }
                                 }
                             }
                         }

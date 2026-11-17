@@ -841,13 +841,41 @@ if [ -z "${MONITOR_MODE_OVERRIDE:-}" ] && [ "${COMPOSITOR:-}" != "none" ] && { c
             declare -A _pm_line_id=()
             _pm_items=()
             _pm_items+=("✅ Conectar")
-            while IFS=$'\t' read -r _pm_id _pm_desc; do
+            while IFS=$'\t' read -r _pm_id _pm_desc _pm_mw _pm_mh; do
                 _pm_mark="[ ]"
                 [ "${_pm_checked[$_pm_id]:-0}" = "1" ] && _pm_mark="[x]"
+                # monitor-layout-menu PR2b (S3/S6): annotate each monitor line
+                # with its REAL spatial disposition — resolution WxH, origin
+                # @(x,y), and a localized relative-position word. The word is
+                # composed from the POSITION KEY returned by
+                # annotate_monitor_position (lib, pure) via MSG_POS_* keys —
+                # the i18n dictionaries stay the only text source. On an
+                # annotation failure (absent id / unparsable geometry) the
+                # line degrades to the plain desc form: the menu must never
+                # blank out over an annotation hiccup. The selection mapping
+                # below keys off the COMPOSED line, so only the rendered text
+                # changes — the single/span decision code is untouched.
+                _pm_pos=$(annotate_monitor_position "$_pm_json" "$_pm_id" 2>/dev/null) || _pm_pos=''
                 _pm_line="${_pm_mark} 󰍹 ${_pm_desc}"
+                if [ -n "$_pm_pos" ]; then
+                    _pm_pos_word="${_pm_pos%% *}"
+                    _pm_pos_xy="${_pm_pos#* }"
+                    case "$_pm_pos_word" in
+                        left)         _pm_pos_text="${MSG_POS_LEFT:-left}" ;;
+                        right)        _pm_pos_text="${MSG_POS_RIGHT:-right}" ;;
+                        top)          _pm_pos_text="${MSG_POS_TOP:-top}" ;;
+                        bottom)       _pm_pos_text="${MSG_POS_BOTTOM:-bottom}" ;;
+                        top-left)     _pm_pos_text="${MSG_POS_TOP_LEFT:-top left}" ;;
+                        top-right)    _pm_pos_text="${MSG_POS_TOP_RIGHT:-top right}" ;;
+                        bottom-left)  _pm_pos_text="${MSG_POS_BOTTOM_LEFT:-bottom left}" ;;
+                        bottom-right) _pm_pos_text="${MSG_POS_BOTTOM_RIGHT:-bottom right}" ;;
+                        *)            _pm_pos_text="${MSG_POS_CENTER:-center}" ;;
+                    esac
+                    _pm_line="${_pm_line} · ${_pm_mw}x${_pm_mh} @(${_pm_pos_xy}) · ${_pm_pos_text}"
+                fi
                 _pm_line_id["$_pm_line"]="$_pm_id"
                 _pm_items+=("$_pm_line")
-            done < <(printf '%s' "$_pm_json" | jq -r '.[] | "\(.id)\t\(.desc)"')
+            done < <(printf '%s' "$_pm_json" | jq -r '.[] | "\(.id)\t\(.desc)\t\(.w // 0)\t\(.h // 0)"')
             _pm_amark="[ ]"
             [ "$_pm_audio" -eq 1 ] && _pm_amark="[x]"
             _pm_aline="${_pm_amark} 󰕾 Audio en este equipo (cliente)"
@@ -942,7 +970,8 @@ if [ -z "${MONITOR_MODE_OVERRIDE:-}" ] && [ "${COMPOSITOR:-}" != "none" ] && { c
         unset _pm_checked _pm_line_id _pm_items _pm_confirm _pm_sel _pm_sel_id _pm_audio \
               _pm_amark _pm_aline _pm_h _pm_n _pm_order _pm_id _pm_desc _pm_mark _pm_line \
               _pm_resolved _pm_i _pm_usb _pm_drive _pm_clipboard _pm_webcam \
-              _pm_umark _pm_uline _pm_dmark _pm_dline _pm_cmark _pm_cline _pm_wmark _pm_wline
+              _pm_umark _pm_uline _pm_dmark _pm_dline _pm_cmark _pm_cline _pm_wmark _pm_wline \
+              _pm_mw _pm_mh _pm_pos _pm_pos_word _pm_pos_xy _pm_pos_text
     fi
     unset _pm_json _pm_count
 fi

@@ -176,6 +176,13 @@ deploy_files() {
     install -D -m 600 "$SCRIPT_DIR/i18n/en.env" ~/.config/rdp/i18n/en.env
     install -D -m 600 "$SCRIPT_DIR/template/template.env" ~/.config/rdp/template.env
 
+    # Quickshell UI (monitor-layout-menu PR2b/T6): the QS selector only works
+    # from the repo unless the QML is deployed next to the profiles/i18n data.
+    # Deployed BY PATH only — the QML content/contract is owned by ui/shell.qml
+    # itself and its qs-contract tests. Mode 644: it is not sensitive data.
+    mkdir -p ~/.config/rdp/ui
+    install -D -m 644 "$SCRIPT_DIR/ui/shell.qml" ~/.config/rdp/ui/shell.qml
+
     # User profiles are NOT created by the installer — it is intentionally
     # neutral and deterministic. Users create their own profiles via:
     #   rdp-connect --new <name>
@@ -225,7 +232,13 @@ run_smoke_test() {
         return 1
     fi
     # Reaching here = parser correctly rejected the hostile profile (non-zero exit)
-    echo "✅ smoke: all checks passed (bash -n + shellcheck + --help + parser-probe)"
+    # (e) QML presence — the Quickshell selector needs ui/shell.qml deployed
+    # (monitor-layout-menu PR2b/T6); a missing file means the deploy step
+    # regressed and the selector would silently stop working.
+    local qml=~/.config/rdp/ui/shell.qml
+    [ -f "$qml" ] \
+        || { echo "❌ smoke: deployed Quickshell UI missing ($qml)"; return 1; }
+    echo "✅ smoke: all checks passed (bash -n + shellcheck + --help + parser-probe + ui/shell.qml present)"
     return 0
 }
 
@@ -240,7 +253,8 @@ write_manifest() {
             .local/lib/rdp/rdp-common.bash \
             .config/rdp/i18n/es.env \
             .config/rdp/i18n/en.env \
-            .config/rdp/template.env
+            .config/rdp/template.env \
+            .config/rdp/ui/shell.qml
     } | LC_ALL=C sort > "$manifest"
     echo "📋 Manifest written to $manifest"
 }

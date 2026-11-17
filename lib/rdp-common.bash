@@ -1032,6 +1032,104 @@ get_monitors_json() {
   printf '%s' "$_CANON_MONITORS"
 }
 
+# ---------------------------------------------------------------------------
+# annotate_monitor_position — relative-position KEY for one canonical monitor
+# ---------------------------------------------------------------------------
+# monitor-layout-menu PR2b (S3/S6): the fallback wofi/walker menu annotates
+# each monitor line with its REAL spatial disposition — never an invented
+# arrangement. This helper derives the disposition from the canonical model
+# ONLY (get_monitors_json output: [{id,desc,x,y,w,h,...}]): pure
+# JSON + id in → "<key> <x> <y>" out, no compositor IPC, no globals.
+#
+#   $1  canonical monitor JSON array (the ACTIVE/enabled set)
+#   $2  target monitor id (exact string match against .id)
+#
+# Prints "<key> <x> <y>" (e.g. "left 0 0", "center 1920 0") and returns 0.
+# Returns 1 (prints nothing) when the id is absent or ambiguous, the JSON is
+# unparsable, or the target geometry is not clean data (x/y integers,
+# w/h > 0) — an adapter regression must fail HERE, never render garbage in
+# the menu.
+#
+# The key is a STABLE TOKEN, not prose: the ENGINE maps it to localized text
+# via the MSG_POS_* i18n keys, so the dictionaries stay the only text source
+# (same split as the canonical model itself: keys here, words in i18n).
+#
+# Derivation — simple and deterministic, exactly as implemented:
+#   n == 1                    → center (a lone monitor has no relative place)
+#   x == set-min x            → left   (only when min-x ≠ max-x)
+#   x == set-max x            → right  (only when min-x ≠ max-x)
+#   x strictly between        → no horizontal qualifier
+#   In the target's x-tie group (rows sharing the target's x): when the
+#   group holds >1 DISTINCT y, y == group-min → top, y == group-max →
+#   bottom. Stacked rows qualify top/bottom ONLY through an x-tie — plain
+#   side-by-side rows never do.
+#   Both qualifiers compose as "<v>-<h>" (top-left … bottom-right); with no
+#   qualifier at all → center (also covers the degenerate identical-x set).
+annotate_monitor_position() {
+  local mon_json="$1" target_id="$2"
+  local n row_data x y min_x max_x g_ymin g_ymax g_distinct hkey vkey stats
+  # Set size; unparsable JSON (or a non-numeric length) → rc 1.
+  n=$(printf '%s' "$mon_json" | jq 'length' 2>/dev/null) || return 1
+  [[ "$n" =~ ^[0-9]+$ ]] || return 1
+  # Resolve the target row: EXACTLY one id match, with clean geometry —
+  # strings via --arg, comparisons on JSON-number types only.
+  row_data=$(printf '%s' "$mon_json" | jq -re --arg id "$target_id" '
+    [ .[] | select((.id | tostring) == $id) ] as $rows
+    | if ($rows | length) == 1 then $rows[0] else null end
+    | if . == null then null
+      elif (.x | type) == "number" and (.y | type) == "number"
+       and (.w | type) == "number" and (.h | type) == "number"
+       and (.x | floor) == .x and (.y | floor) == .y
+       and .w > 0 and .h > 0
+      then "\(.x)|\(.y)"
+      else null
+      end' 2>/dev/null) || return 1
+  # jq -e already fails on the null outputs above; the explicit check keeps
+  # the contract local to this function (defense against -e flag drift).
+  if [ -z "$row_data" ] || [ "$row_data" = "null" ]; then return 1; fi
+  IFS='|' read -r x y <<< "$row_data"
+  if [ "$n" -eq 1 ]; then
+    printf 'center %s %s\n' "$x" "$y"
+    return 0
+  fi
+  # Set-wide min/max x + the target's x-tie group stats, one jq pass.
+  stats=$(printf '%s' "$mon_json" | jq -r --argjson tx "$x" '
+    (map(.x) | min) as $mn | (map(.x) | max) as $mx
+    | [ .[] | select(.x == $tx) ] as $grp
+    | "\($mn) \($mx) \($grp | map(.y) | min) \($grp | map(.y) | max) \($grp | map(.y) | unique | length)"' 2>/dev/null) || return 1
+  # shellcheck disable=SC2086  # intentional word split of 5 integer fields
+  read -r min_x max_x g_ymin g_ymax g_distinct <<< "$stats"
+  if ! [[ "$min_x" =~ ^-?[0-9]+$ && "$max_x" =~ ^-?[0-9]+$ \
+       && "$g_ymin" =~ ^-?[0-9]+$ && "$g_ymax" =~ ^-?[0-9]+$ \
+       && "$g_distinct" =~ ^[0-9]+$ ]]; then return 1; fi
+  hkey=''
+  vkey=''
+  if [ "$min_x" -ne "$max_x" ]; then
+    if [ "$x" -eq "$min_x" ]; then
+      hkey='left'
+    elif [ "$x" -eq "$max_x" ]; then
+      hkey='right'
+    fi
+  fi
+  if [ "$g_distinct" -gt 1 ]; then
+    if [ "$y" -eq "$g_ymin" ]; then
+      vkey='top'
+    elif [ "$y" -eq "$g_ymax" ]; then
+      vkey='bottom'
+    fi
+  fi
+  if [ -n "$hkey" ] && [ -n "$vkey" ]; then
+    printf '%s-%s %s %s\n' "$vkey" "$hkey" "$x" "$y"
+  elif [ -n "$hkey" ]; then
+    printf '%s %s %s\n' "$hkey" "$x" "$y"
+  elif [ -n "$vkey" ]; then
+    printf '%s %s %s\n' "$vkey" "$x" "$y"
+  else
+    printf 'center %s %s\n' "$x" "$y"
+  fi
+  return 0
+}
+
 # get_dpi_scale (D5) — backend-internal DPI scale source
 #
 # Prints a monitors JSON ARRAY whose .[0].scale is the DPI scale, so the

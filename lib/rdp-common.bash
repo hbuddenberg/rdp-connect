@@ -315,6 +315,65 @@ compute_dpi_flags() {
 }
 
 # ---------------------------------------------------------------------------
+# compute_expand_canvas — expand-mode canvas over the canonical monitor model
+# (compositor-aware PR3, tasks 3.2/3.3)
+# ---------------------------------------------------------------------------
+# compute_expand_canvas <canonical_monitors_json> <selected_ids_csv>
+#
+# Pure: no IPC — the canonical JSON arrives already LOGICAL (span-mode math
+# shared with --span; the /scale physical→logical conversion lives ONLY in
+# _monitors_hypr). Sets globals consumed by the engine's --expand block:
+#   EXPAND_W / EXPAND_H    Σ .w / max .h over the SELECTED monitors
+#   EXPAND_X / EXPAND_Y    min .x / min .y over the SELECTED monitors
+#   EXPAND_ANCHOR_ID/X/Y   the selected monitor with min x (tiebreak min y)
+#                          — it hosts the canvas origin: under niri positions
+#                          are monitor-view-local (D8 live gate, openspec
+#                          compositor-aware checklist.md), so the engine moves
+#                          the window onto this output first and then offsets
+#                          the origin by this monitor's own origin; under hypr
+#                          movewindowpixel is global-logical and the engine
+#                          uses EXPAND_X/Y directly.
+# Selector tokens match via (.id | tostring): hypr numeric ids AND niri
+# output names (strings) both work. One jq invocation emits the 7 values
+# tab-separated; a single read parses them.
+# rc≠0 (globals untouched) on: empty CSV, no token matching a monitor, or
+# null/unparsable geometry — the caller prints its existing canvas error.
+# Strict-mode safe (set -euo pipefail): jq's rc is captured with || return 1,
+# never masked with a cosmetic guard; nothing here is ever interpreted as
+# shell code (argv tokens and jq --arg only).
+compute_expand_canvas() {
+  local mon_json="$1" ids_csv="$2" row
+  row=$(printf '%s' "$mon_json" | jq -r --arg ids "$ids_csv" '
+    [ $ids | split(",") | map(gsub("^\\s+|\\s+$"; ""))[] | select(length > 0) ] as $sel
+    | if ($sel | length) == 0 then error("expand: empty monitor selection") else . end
+    | [ .[] | select((.id | tostring) as $i | $sel | index($i)) ] as $m
+    | if ($m | length) == 0 then error("expand: no monitor matches the selection") else . end
+    | ($m | sort_by(.x, .y) | .[0]) as $a
+    | [ ($m | map(.w) | add),
+        ($m | map(.h) | max),
+        ($m | map(.x) | min),
+        ($m | map(.y) | min),
+        ($a.id | tostring),
+        ($a.x),
+        ($a.y) ]
+    | @tsv' 2>/dev/null) || return 1
+  [ -n "$row" ] || return 1
+  local w h x y anchor_id anchor_x anchor_y v
+  IFS=$'\t' read -r w h x y anchor_id anchor_x anchor_y <<< "$row" || return 1
+  # "null" (or any non-integer) geometry from jq must REJECT, never fall
+  # through as a bogus coordinate: a strict allowlist, same spirit as
+  # parse_env_safe — only clean integers reach the globals.
+  for v in "$w" "$h" "$x" "$y" "$anchor_x" "$anchor_y"; do
+    [[ "$v" =~ ^-?[0-9]+$ ]] || return 1
+  done
+  [[ -n "$anchor_id" && "$anchor_id" != "null" ]] || return 1
+  # shellcheck disable=SC2034  # EXPAND_* consumed by engine/rdp-connect --expand (sourced lib pattern)
+  EXPAND_W="$w" EXPAND_H="$h" EXPAND_X="$x" EXPAND_Y="$y" \
+    EXPAND_ANCHOR_ID="$anchor_id" EXPAND_ANCHOR_X="$anchor_x" EXPAND_ANCHOR_Y="$anchor_y"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
 # F6 — require_cmd: startup dependency preflight
 # ---------------------------------------------------------------------------
 # require_cmd <name> [pkg_hint]
@@ -1024,6 +1083,27 @@ dispatch_move() {
       ;;
     ''|hypr)
       _hypr_dispatch dispatch movewindowpixel "exact ${x} ${y},class:${WM_CLASS:-}"
+      ;;
+  esac
+  return 0
+}
+
+dispatch_move_to_output() {
+  local output="$1"
+  case "${COMPOSITOR:-}" in
+    niri)
+      _niri_window_id || { _dispatch_noop; return 0; }
+      # D8 live gate (openspec compositor-aware checklist.md, 2026-11-17):
+      # this niri build has NO move-window-to-output action — the action is
+      # move-window-to-monitor, and THIS action takes --id (--window-id is
+      # rejected for it; only move-window-to-workspace accepts --window-id).
+      _niri_dispatch msg action move-window-to-monitor --id "$_WIN_TOKEN" "$output"
+      ;;
+    none)
+      _dispatch_noop
+      ;;
+    ''|hypr)
+      _hypr_dispatch dispatch movetoworkspacesilent "mon:${output},class:${WM_CLASS:-}"
       ;;
   esac
   return 0

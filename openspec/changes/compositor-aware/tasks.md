@@ -214,15 +214,38 @@ Chain strategy: pending
   (c) XWayland `app_id` ↔ `/wm-class` mapping (probe with a scratch xwayland client, e.g.
   `xeyes`/`xterm` if available). Record results in checklist; any fail/no-run ⇒ degraded expand.
   Needs live session; mutating probe confined to a disposable scratch window.
-  - [ ] MV: three probe results + wire/degraded decision recorded in checklist.md.
-- [ ] 3.2 **RED** — `niri_degraded_expand_fallback` (fullscreen on selected output + WARN
+  - [x] MV: three probe results + wire/degraded decision recorded in checklist.md.
+    - Ejecutado 2026-11-17 (niri 26.04 8ed0da4 en vivo, scratch `foot --app-id=d8-scratch`):
+      (a) move-floating-window `-x/-y` ABSOLUTO con clamping a la vista; (b) coordenadas LOCALES
+      al workspace-view del monitor (`tile_pos_in_workspace_view`, NO globales); (c) app_id del
+      cliente == /wm-class confirmado con la sesión SDL viva de SmartBots-Server-01. ADEMÁS:
+      este build NO tiene `move-window-to-output` → la acción es `move-window-to-monitor
+      --id <ID> <OUTPUT>` (nota: `move-window-to-workspace` SÍ acepta `--window-id`).
+      Decisión: **WIRE** (canvas global → local del monitor ancla). Detalle en checklist.md.
+- [x] 3.2 **RED** — `niri_degraded_expand_fallback` (fullscreen on selected output + WARN
   `MSG_EXPAND_DEGRADED`, never silent breakage); if 3.1 verified semantics: RED cases for the
   wired positioning (3-call w/h/move geometry). Add `MSG_EXPAND_DEGRADED` to `i18n/{es,en}.env`.
-- [ ] 3.3 **GREEN** — wire niri expand per recorded semantics OR degraded expand; migrate the
+  - DONE 2026-11-17: D8 resolved to WIRE → the conditional branch applied: wired-positioning
+    RED cases landed (12/12 failed for the right reasons: dispatch_move_to_output rc-127 ×3,
+    expand-mode stale greps ×3, WM_CLASS structural, no_raw offenders, expand_canvas ×4 incl.
+    strict-mode rejection guards). MSG_EXPAND_DEGRADED NOT added (wired — no degraded path).
+- [x] 3.3 **GREEN** — wire niri expand per recorded semantics OR degraded expand; migrate the
   expand path off raw hyprctl (engine group 5 expand sites :223–267) through wrappers
   (`compositor_find_window` app_id match); remove PR2's temporary allowlist →
   `no_raw_compositor_ipc_in_engine` fully green. Deps: 3.1, 3.2, 2.5.
   Verify: `bats tests/expand-mode.bats tests/backends.bats tests/niri-api.bats`.
+  - DONE 2026-11-17 (writer + independent parent verification): lib +compute_expand_canvas
+    (canonical in, Σ.w/max.h/min.x,y + min-x anchor, strict integer allowlist) +
+    dispatch_move_to_output (niri `move-window-to-monitor --id` per D8 · hypr
+    `movetoworkspacesilent mon:` · none noop-WARN); engine --expand block fully migrated
+    (presence via compositor_find_window, canonical monitors, canvas via compute_expand_canvas,
+    ORDER float→resize→move-last, niri anchor-output move + anchor-relative coords, hypr
+    global-logical); allowlist + guard-the-guard removed. GREEN: focused 44/44, full suite
+    262/262 rc=0 (baseline 254 + 8 new), make lint clean. Ratified deviations: canvas-error
+    echo literal "(monitores/jq)"; span-mode.bats::engine_computes_span_canvas_from_hyprctl_monitors
+    retargeted to canonical anchors (old grep passed via the expand block's coincidental
+    literals since PR2 — retarget makes it pin the span block). tests/backends.bats →
+    compositor-backends.bats (PR1a rename). Parent header-comment cleanup rides this slice.
 - [ ] 3.4 **Create checklist artifact** — `openspec/changes/compositor-aware/checklist.md`:
   6 items × {niri, hyprland} columns: (1) real-profile connect — `ti-partner` (DISABLE_DPI=1)
   + `SmartBots` (DPI-active), (2) monitor canvas per mode, (3) PREFERRED_WS pin, (4) DPI flags,

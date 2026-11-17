@@ -496,3 +496,93 @@ _hypr_clients_json()  { cat "${TESTS_DIR}/fixtures/compositor/hypr-clients.json"
 # (niri_action_forms_static_guard moved to tests/niri-api.bats in PR2 — the
 # spec annotations name niri-api.bats as the structural-twin home.)
 
+# ============================================================================
+# Expand canvas over the canonical model (spec: compositor-backends::
+# expand-gate — tasks 3.2/3.3). compute_expand_canvas is PURE over the
+# canonical monitor JSON (get_monitors_json): Σ .w / max .h / min .x/.y over
+# the SELECTED monitors plus the min-x anchor monitor (tiebreak min y) that
+# hosts the canvas origin — under niri positions are monitor-view-local
+# (D8 live gate, openspec checklist.md 2026-11-17), so the engine first moves
+# the window onto the anchor output and offsets the canvas origin by the
+# anchor's own origin. Selector tokens match via (.id | tostring): hypr
+# numeric ids AND niri output names both work. The /scale conversion stays
+# ONLY in _monitors_hypr (niri-api.bats::scale_conversion_only_in_hypr_adapter).
+# ============================================================================
+
+@test "expand_canvas_hypr_fixture_full_selection" {
+  # Real adapter chain: hyprctl() fixture mock → _monitors_hypr → canonical
+  # (ids 0,1,2; logical 1920x1080/x0 · 2560x1440/x1920 · 1920x1080/x4480 —
+  # the /scale rounding happened inside the adapter, NOT here).
+  COMPOSITOR=hypr
+  hyprctl() { _hypr_monitors_json; }
+  local canon
+  canon=$(get_monitors_json)
+  compute_expand_canvas "$canon" "0,1,2"
+  [ "$EXPAND_W" = "6400" ]
+  [ "$EXPAND_H" = "1440" ]
+  [ "$EXPAND_X" = "0" ]
+  [ "$EXPAND_Y" = "0" ]
+  [ "$EXPAND_ANCHOR_ID" = "0" ]
+  [ "$EXPAND_ANCHOR_X" = "0" ]
+  [ "$EXPAND_ANCHOR_Y" = "0" ]
+}
+
+@test "expand_canvas_desc_tokens_via_resolve_monitor_order" {
+  # The --monitor-order path end to end: desc tokens resolve over canonical
+  # preserving selector order ("1,0"), and the ANCHOR is still the min-x
+  # monitor (id 0) — independent of the order the selector happened to name.
+  COMPOSITOR=hypr
+  hyprctl() { _hypr_monitors_json; }
+  local canon ids
+  canon=$(get_monitors_json)
+  ids=$(resolve_monitor_order "$canon" "XG27ACS,XVNNT6BTAPBL")
+  [ "$ids" = "1,0" ]
+  compute_expand_canvas "$canon" "$ids"
+  [ "$EXPAND_W" = "4480" ]
+  [ "$EXPAND_X" = "0" ]
+  [ "$EXPAND_ANCHOR_ID" = "0" ]
+}
+
+@test "expand_canvas_only_requested_ids_contribute_mixed_y" {
+  # Inline canonical (backend-agnostic — zero IPC): ids are NAMES (exercises
+  # the (.id | tostring) token match), monitor C is NOT selected and must
+  # contribute nothing to any coordinate, and y origins are mixed (A sits at
+  # y=1080, B at y=0) — canvas Y is the min over SELECTED monitors (0),
+  # independent of the anchor's own origin (A anchors at y=1080).
+  local canon='[
+    {"id":"A","desc":"A","x":0,   "y":1080,"w":2560,"h":1440,"scale":1,"ws_ref":"1"},
+    {"id":"B","desc":"B","x":1920,"y":0,   "w":1920,"h":1080,"scale":1,"ws_ref":"2"},
+    {"id":"C","desc":"C","x":4480,"y":0,   "w":1920,"h":1080,"scale":1,"ws_ref":"3"}]'
+  compute_expand_canvas "$canon" "B,A"
+  [ "$EXPAND_W" = "4480" ]
+  [ "$EXPAND_H" = "1440" ]
+  [ "$EXPAND_X" = "0" ]
+  [ "$EXPAND_Y" = "0" ]
+  [ "$EXPAND_ANCHOR_ID" = "A" ]
+  [ "$EXPAND_ANCHOR_X" = "0" ]
+  [ "$EXPAND_ANCHOR_Y" = "1080" ]
+}
+
+@test "expand_canvas_rejects_empty_and_unmatched_selections" {
+  # rc≠0 with nothing set: empty CSV, and a selector that matches no monitor
+  # — the engine prints its existing canvas error and exits 1 (strict-mode
+  # safe: the rc must surface as a clean rejection, never an unbound-variable
+  # abort). The -ne 127 assertions guard the wrong failure reason (a missing
+  # function) so this case cannot pass vacuously before the helper exists.
+  local canon='[{"id":0,"desc":"d","x":0,"y":0,"w":1920,"h":1080,"scale":1,"ws_ref":"1"}]'
+  run compute_expand_canvas "$canon" ""
+  [ "$status" -ne 0 ]
+  [ "$status" -ne 127 ]
+  run compute_expand_canvas "$canon" "9"
+  [ "$status" -ne 0 ]
+  [ "$status" -ne 127 ]
+  run bash -c 'set -euo pipefail
+    source "$1"
+    compute_expand_canvas "$2" ""' _ "${LIB_FILE}" \
+      '[{"id":0,"x":0,"y":0,"w":1920,"h":1080,"scale":1,"ws_ref":"1"}]'
+  # Under strict mode the rejection must surface as exactly rc 1 (set -e
+  # propagates the failing command's status) — a missing function (127) or
+  # an unbound-variable abort is a different, wrong failure.
+  [ "$status" -eq 1 ]
+}
+

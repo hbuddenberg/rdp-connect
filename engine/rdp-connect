@@ -3,8 +3,10 @@
 # T2.2 (F4): strict mode for the entire engine. Tactical `|| true` is applied
 # ONLY to documented cosmetic compositor dispatch and notify-send calls —
 # since compositor-aware PR2 those live in the lib dispatch wrappers
-# (lib/rdp-common.bash::_hypr_dispatch/_niri_dispatch) and the raw --expand
-# block (PR3-pending) — NEVER on xfreerdp3, flock, jq, file tests, or any
+# (lib/rdp-common.bash::_hypr_dispatch/_niri_dispatch; PR3 migrated the
+# --expand block onto them too — zero raw compositor IPC remains in this
+# engine, guarded by niri-api.bats::no_raw_compositor_ipc_in_engine) —
+# NEVER on xfreerdp3, flock, jq, file tests, or any
 # security-relevant call (per engine-robustness spec).
 set -euo pipefail
 
@@ -285,78 +287,90 @@ fi
 # against a running window, not a profile launch, so profile config is not
 # re-read; pass the flags explicitly if you want a monitor subset.
 #
-# CLASSIC hyprctl dispatch syntax (movewindowpixel/resizewindowpixel/
-# setfloating) — NOT the Lua hl.dsp.* API, which only works when Hyprland's
-# optional Lua config manager is active. Verified live against a running
-# rdp-* window on Hyprland 0.56.1 with classic config; `|| true` still guards
-# every call in case a future Hyprland version changes this again.
+# All compositor IPC rides the lib wrappers (compositor-aware PR3; the D8
+# live gate is RESOLVED — openspec/changes/compositor-aware/checklist.md):
+# window presence via compositor_find_window, canvas via
+# compute_expand_canvas, mutations via dispatch_float / dispatch_resize /
+# dispatch_move_to_output / dispatch_move. The CLASSIC hyprctl dispatch
+# syntax itself (movewindowpixel/resizewindowpixel/setfloating) lives inside
+# the wrappers, byte-identical to this block's pre-migration raw calls —
+# NOT the Lua hl.dsp.* API, which only works when Hyprland's optional Lua
+# config manager is active (see tests/hyprland-api.bats); the wrappers'
+# documented-cosmetic `|| true` still guards every dispatch in case a future
+# Hyprland version changes the forms again.
 if [ "${1:-}" == "--expand" ]; then
     EXPAND_PROFILE="${2:-}"
     [ -z "$EXPAND_PROFILE" ] && { echo "Uso: rdp-connect --expand <perfil>" >&2; exit 1; }
     EXPAND_CLASS="rdp-${EXPAND_PROFILE}"
+    # The dispatch wrappers key off WM_CLASS (and _WIN_TOKEN under niri);
+    # this early-exit path never reaches the launch pipeline's assignment
+    # (WM_CLASS="rdp-${PROFILE}"), so set it here.
+    WM_CLASS="$EXPAND_CLASS"
 
-    # compositor-aware PR2 guard: expand positioning under niri is gated on
-    # the D8 live verification (abs-vs-delta semantics, coordinate space,
-    # XWayland app_id mapping — PR3 task 3.1). Refuse with a WARN instead of
-    # firing raw hyprctl at the wrong compositor. Under COMPOSITOR=none this
-    # guard is not needed: the find-window check below can never succeed
-    # (no session window exists), so --expand fails with its existing
-    # "no hay sesión activa" message (D9). Everything below stays raw
-    # hyprctl until PR3 migrates it behind the wrappers — allowlisted by
-    # niri-api.bats::no_raw_compositor_ipc_in_engine.
-    if [ "${COMPOSITOR:-}" = "niri" ]; then
-        log_event "WARN" "--expand bajo niri: pendiente del gate de verificación en vivo (D8, PR3). COMPOSITOR=niri."
-        echo "rdp-connect --expand: soporte niri llega tras el gate de verificación en vivo (PR3)." >&2
-        exit 1
-    fi
-
-    if ! hyprctl clients -j 2>/dev/null | jq -e --arg c "$EXPAND_CLASS" 'any(.[]; .class==$c)' >/dev/null 2>&1; then
+    # Window presence poll (D6). Under COMPOSITOR=none it can never match
+    # (no session window exists), so --expand fails below with the existing
+    # "no hay sesión activa" message (D9).
+    if ! compositor_find_window "$EXPAND_CLASS"; then
         echo "rdp-connect --expand: no hay sesión activa para '$EXPAND_PROFILE' (class=$EXPAND_CLASS)." >&2
         exit 1
     fi
 
+    _exp_mon=$(get_monitors_json)
     # sort_by(.x): hyprctl's numeric monitor `id` is assigned by detection/
     # connection order, NOT physical left-to-right position (confirmed on
     # real hardware — see tests/monitor-config.bats). Without this, the
     # default "all detected" id list can put remote-monitor content in the
     # wrong physical slot even though the window itself lands correctly.
-    _exp_ids=$(hyprctl monitors -j | jq -r 'sort_by(.x) | .[].id' | paste -sd, -)
+    _exp_ids=$(printf '%s' "$_exp_mon" | jq -r 'sort_by(.x) | .[] | .id' | paste -sd, -)
     if [ -n "${MONITOR_ORDER_OVERRIDE:-}" ]; then
-        # Tokens may be numeric hyprctl ids OR description substrings (e.g.
-        # "Dell U2417H XVNNT6BTAPBL") — resolve_monitor_order (lib) handles
-        # both; description survives a port/id renumber across reboots.
-        if ! _exp_ids=$(resolve_monitor_order "$(hyprctl monitors -j)" "$MONITOR_ORDER_OVERRIDE"); then
+        # Tokens may be numeric hypr ids, niri output names, OR description
+        # substrings (e.g. "XG27ACS", "DP-2", "Dell U2417H XVNNT6BTAPBL") —
+        # resolve_monitor_order (lib) handles all three over the canonical
+        # model; description survives a port/id renumber across reboots.
+        if ! _exp_ids=$(resolve_monitor_order "$_exp_mon" "$MONITOR_ORDER_OVERRIDE"); then
             echo "rdp-connect --expand: no se pudo resolver --monitor-order ('$MONITOR_ORDER_OVERRIDE')." >&2
             exit 1
         fi
     elif [ -n "${MONITORS_OVERRIDE:-}" ]; then
         _exp_ids=$(printf '%s\n' "$_exp_ids" | tr ',' '\n' | head -n "$MONITORS_OVERRIDE" | paste -sd, -)
     fi
-    _exp_json=$(hyprctl monitors -j 2>/dev/null | jq -c --arg ids "$_exp_ids" \
-        '($ids | split(",") | map(tonumber)) as $sel
-         | [.[] | select(.id as $i | $sel | index($i) != null)]' 2>/dev/null || true)
-    # width/height / .scale: hyprctl reports PHYSICAL pixel width/height, but
-    # movewindowpixel/resizewindowpixel/x/y all operate in Hyprland's LOGICAL
-    # (scale-adjusted) coordinate space — confirmed live: two 1920x1080
-    # monitors at scale 0.75 report logical width 2560 (matching a real
-    # 2560x1440 monitor at scale 1.0's x-spacing of 2560). Using raw physical
-    # width/height here would undersize the canvas on any scaled monitor.
-    _exp_w=$(printf '%s' "${_exp_json:-[]}" | jq '[.[] | (.width / .scale) | round] | add // empty' 2>/dev/null || true)
-    _exp_h=$(printf '%s' "${_exp_json:-[]}" | jq '[.[] | (.height / .scale) | round] | max // empty' 2>/dev/null || true)
-    _exp_x=$(printf '%s' "${_exp_json:-[]}" | jq '[.[].x] | min // 0' 2>/dev/null || echo 0)
-    _exp_y=$(printf '%s' "${_exp_json:-[]}" | jq '[.[].y] | min // 0' 2>/dev/null || echo 0)
-    if [ -z "${_exp_w:-}" ] || [ -z "${_exp_h:-}" ]; then
-        echo "rdp-connect --expand: no se pudo calcular el canvas (hyprctl/jq)." >&2
+    # width/height arrive already LOGICAL from the canonical model (the /scale
+    # physical→logical conversion lives ONLY in the hypr adapter — confirmed
+    # live: two 1920x1080 monitors at scale 0.75 report logical width 2560,
+    # matching a real 2560x1440 monitor at scale 1.0's x-spacing; raw physical
+    # sizes would undersize the canvas on any scaled monitor). All of
+    # movewindowpixel/resizewindowpixel/x/y operate in that logical space, so
+    # no conversion happens here. rc≠0 (empty CSV / no matching id / null or
+    # unparsable geometry) → the existing canvas error below.
+    if ! compute_expand_canvas "$_exp_mon" "$_exp_ids"; then
+        echo "rdp-connect --expand: no se pudo calcular el canvas (monitores/jq)." >&2
         exit 1
     fi
 
     # ORDER MATTERS: resizewindowpixel resets the window's absolute position
-    # as a side effect (confirmed live) — movewindowpixel MUST run last.
-    hyprctl dispatch setfloating "class:$EXPAND_CLASS" &>/dev/null || true
-    hyprctl dispatch resizewindowpixel "exact ${_exp_w} ${_exp_h},class:$EXPAND_CLASS" &>/dev/null || true
-    hyprctl dispatch movewindowpixel "exact ${_exp_x} ${_exp_y},class:$EXPAND_CLASS" &>/dev/null || true
-    echo "rdp-connect --expand: '$EXPAND_PROFILE' -> ${_exp_w}x${_exp_h} en (${_exp_x},${_exp_y})."
-    unset _exp_ids _exp_json _exp_w _exp_h _exp_x _exp_y
+    # as a side effect (confirmed live) — the move MUST run last. Dispatch
+    # failures are the documented-cosmetic class (the wrappers carry `|| true`).
+    dispatch_float
+    dispatch_resize "$EXPAND_W" "$EXPAND_H"
+    if [ "${COMPOSITOR:-}" = "niri" ]; then
+        # D8 (live gate, openspec checklist.md 2026-11-17): niri positions
+        # are ABSOLUTE and LOCAL to the monitor's workspace-view, not global-
+        # logical — first move the window onto the anchor output (the min-x
+        # selected monitor, tiebreak min y), then place it at the canvas
+        # origin offset by the anchor's own origin. For contiguous left-to-
+        # right layouts the offset is (0,0); mixed-y rows still resolve
+        # correctly because EXPAND_X/Y are the min over the SELECTED monitors,
+        # independent of the anchor's own y.
+        dispatch_move_to_output "$EXPAND_ANCHOR_ID"
+        dispatch_move "$((EXPAND_X - EXPAND_ANCHOR_X))" "$((EXPAND_Y - EXPAND_ANCHOR_Y))"
+    else
+        # hypr movewindowpixel is global-logical: the canvas origin applies
+        # directly (no monitor-local conversion).
+        dispatch_move "$EXPAND_X" "$EXPAND_Y"
+    fi
+    echo "rdp-connect --expand: '$EXPAND_PROFILE' -> ${EXPAND_W}x${EXPAND_H} en (${EXPAND_X},${EXPAND_Y})."
+    unset _exp_ids _exp_mon EXPAND_W EXPAND_H EXPAND_X EXPAND_Y \
+        EXPAND_ANCHOR_ID EXPAND_ANCHOR_X EXPAND_ANCHOR_Y
     exit 0
 fi
 

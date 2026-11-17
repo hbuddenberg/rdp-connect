@@ -33,30 +33,40 @@ Quickshell chips and the fallback wofi/walker lines MUST present the SAME set
 - THEN both surfaces offer exactly the same N entries with the same tokens
 - AND (@test `precheck-menu.bats::qs_and_fallback_same_active_set`)
 
-### Requirement: Disposition visualization (S3, S6, S8)
+### Requirement: Disposition visualization and map-first selection (S3, S6, S8→S9)
 
 The menu MUST present the REAL spatial disposition as the compositor reports
 it, from canonical x/y/w/h — never an invented arrangement. Quickshell:
 `ui/shell.qml` MUST draw a monitor map as rectangles scaled from the canonical
-geometry delivered via the existing `/tmp/rdp-data-*.json` data contract,
-highlighting the selected chips; the map MUST be VISUAL-ONLY — no click or
-selection control (S8; selection stays on the PANTALLAS ACTIVAS chips).
+geometry delivered via the existing `/tmp/rdp-data-*.json` data contract.
+S9 (supersedes the S8 visual-only aspect for the map): each rectangle MUST be
+CLICKABLE and toggles that monitor's selection — the map is THE selection
+control; the PANTALLAS ACTIVAS chips are REMOVED (device toggles stay). Each
+rectangle MUST display its resolution (WxH). The map MUST live in an overlay
+panel that stays collapsed on top of the modal and expands when pressed.
 Fallback: wofi/walker menu lines MUST be annotated with each monitor's relative
 position + coordinates; selecting an annotated map line MUST be a no-op (R4).
 
-#### Scenario: QS map renders canonical geometry
+#### Scenario: QS map renders canonical geometry with resolution labels
 
 - GIVEN a data JSON with two side-by-side outputs (x=0 and x=1920, logical w/h)
 - WHEN the Quickshell map renders
-- THEN rectangle placement and sizes derive from canonical x/y/w/h (structurally checkable from the derived geometry), selected chips highlighted
+- THEN rectangle placement and sizes derive from canonical x/y/w/h (structurally checkable from the derived geometry), and each rectangle displays its resolution text
 - AND (JSON contract + structural checks; live visual verification — no QML test harness exists, R7)
 
-#### Scenario: QS map has no click control
+#### Scenario: QS map is the selection control
 
 - GIVEN the monitor map component in `ui/shell.qml`
 - WHEN structural checks scan the QML
-- THEN the map exposes no mouse/click/selection handler; chip selection remains the only input
-- AND (structural grep contract in `ui-helpers.bats`)
+- THEN each rectangle exposes exactly one click/toggle handler bound to its monitor id; the PANTALLAS ACTIVAS chips no longer exist; selected state highlights the rectangle reactively
+- AND (structural grep contract in `tests/qs-contract.bats`)
+
+#### Scenario: QS overlay panel stays collapsed and expands on press
+
+- GIVEN the modal open with the map overlay
+- WHEN the collapsed overlay header is pressed
+- THEN the panel expands showing the full map; pressing again collapses it; the collapsed state stays overlaid (never pushes layout)
+- AND (structural grep contract + live visual verification)
 
 #### Scenario: Fallback lines are annotated and inert
 
@@ -64,6 +74,41 @@ position + coordinates; selecting an annotated map line MUST be a no-op (R4).
 - WHEN the wofi/walker fallback lines are built
 - THEN each line carries its relative position + coordinates, and selecting an annotated map line performs no action
 - AND (@test `precheck-menu.bats::map_line_selection_is_noop`)
+
+### Requirement: Output resolution control (S9)
+
+The expanded map panel MUST offer per-output manual resolution change using
+the REAL modes of each backend: niri (`niri msg output <name> mode
+<WxH>[@<Hz>]`), KDE (`kscreen-doctor output.<name>.mode.<idx>`), Hyprland
+(`hyprctl keyword monitor <name>,<WxH>@<Hz>,<pos>,<scale>`). The available
+modes MUST come from the backend's own output data (never invented); the
+applied change MUST be live (the compositor validates and rejects invalid
+modes) and MUST NOT persist anything destructive — the user can re-change the
+mode from the same panel. Engine surface: a dedicated non-interactive action
+(e.g. `rdp-connect --set-monitor-mode <output> <WxH>[@<Hz>]`) implemented in
+the lib backend layer, so the QML invokes ONE command regardless of backend
+(Quickshell Process spawn); it MUST NOT touch the password path.
+
+#### Scenario: Available modes come from backend data
+
+- GIVEN an output whose backend reports N available modes
+- WHEN the expanded panel lists resolutions for that output
+- THEN exactly those backend-reported modes are offered (current mode marked), no invented entries
+- AND (JSON contract on the data file + structural checks)
+
+#### Scenario: Apply invokes the backend action live
+
+- GIVEN the user picks a mode for output DP-5
+- WHEN the action runs
+- THEN the per-backend set-mode command is invoked with that output and mode (argv-capture under a mocked backend), rc 0
+- AND (@test `tests/qs-contract.bats` or focused suite; live verify on niri)
+
+#### Scenario: Invalid mode degrades without crash
+
+- GIVEN a mode the compositor rejects (rc≠0)
+- WHEN the apply action returns
+- THEN the UI shows a visible warning and the previous mode stays; no crash, no partial state
+- AND (structural + contract checks; i18n warning key present in es/en)
 
 ### Requirement: Placement guarantee (S4)
 

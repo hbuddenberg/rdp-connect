@@ -37,8 +37,9 @@ setup() {
   # Scrub compositor state + session hints: this file runs on a live niri
   # host where NIRI_SOCKET/XDG_CURRENT_DESKTOP are exported — detection MUST
   # be tested against controlled hints only.
-  unset COMPOSITOR _PROBE_JSON_HYPR _PROBE_JSON_NIRI _CANON_MONITORS _WIN_TOKEN
+  unset COMPOSITOR _PROBE_JSON_HYPR _PROBE_JSON_NIRI _PROBE_TEXT_KDE _CANON_MONITORS _WIN_TOKEN
   unset NIRI_SOCKET HYPRLAND_INSTANCE_SIGNATURE XDG_CURRENT_DESKTOP
+  unset KDE_FULL_SESSION KDE_SESSION_VERSION
 }
 
 # ---------------------------------------------------------------------------
@@ -64,6 +65,13 @@ _hypr_monitors_json() { cat "${TESTS_DIR}/fixtures/compositor/hypr-monitors.json
 _niri_outputs_json()  { cat "${TESTS_DIR}/fixtures/compositor/niri-outputs.json"; }
 _niri_workspaces_json() { cat "${TESTS_DIR}/fixtures/compositor/niri-workspaces.json"; }
 _hypr_clients_json()  { cat "${TESTS_DIR}/fixtures/compositor/hypr-clients.json"; }
+
+# monitor-layout-menu PR1: frozen synthetic kscreen-doctor -o text (verified
+# against libkscreen doctor.cpp; DP-1 enabled 2560x1440@(0,0) scale 1 ·
+# DP-2 enabled 1920x1200@1.25 -> logical Geometry 2560,0 1536x960 · eDP-1
+# DISABLED and must be excluded). ANSI-escaped variant for the strip test
+# lives in kde-api.bats (escapes wrap enabled/disabled/connected only).
+_kde_doctor_text()    { cat "${TESTS_DIR}/fixtures/compositor/kde-outputs-doctor.txt"; }
 
 # ============================================================================
 # Detection (spec: compositor-backends::detection — 4 scenarios)
@@ -124,6 +132,93 @@ _hypr_clients_json()  { cat "${TESTS_DIR}/fixtures/compositor/hypr-clients.json"
     printf "COMPOSITOR=%s" "$COMPOSITOR"' _ "${LIB_FILE}"
   [ "$status" -eq 0 ]
   [ "$output" = "COMPOSITOR=hypr" ]
+}
+
+@test "detect_kde_via_text_probe" {
+  # Spec scenario "KDE Plasma Wayland session detected via text probe":
+  # hints order kde first; the PATH-shadowed kscreen-doctor answers the
+  # frozen doctor TEXT with rc=0. kscreen-doctor -o is human text, NOT JSON
+  # (monitor-layout-menu T3), so the validity probe is rc + a text-shape
+  # marker — never a jq -e . pipe.
+  _setup_fakebin
+  export KDE_FULL_SESSION="1" KDE_SESSION_VERSION="6"
+  _fake_cli kscreen-doctor "$(_kde_doctor_text)" 0
+  _fake_cli hyprctl 'HYPRLAND_INSTANCE_SIGNATURE not set! (is hyprland running?)' 1
+  _fake_cli niri 'error connecting to the niri socket' 1
+  detect_compositor
+  [ "$COMPOSITOR" = "kde" ]
+  # The winning probe's TEXT is cached for _monitors_kde (≤1 doctor IPC/run).
+  [[ "${_PROBE_TEXT_KDE:-}" == *'Output: '* ]]
+}
+
+@test "detect_kde_candidate_order_respects_hints" {
+  # All three probes answer validly: with NO kde hints the default tail
+  # order (hypr, niri, kde) decides — hypr wins. Adding a KDE hint may only
+  # RE-ORDER (kde jumps the queue) — kde's own valid probe then decides.
+  _setup_fakebin
+  _fake_cli kscreen-doctor "$(_kde_doctor_text)" 0
+  _fake_cli hyprctl "$(_hypr_monitors_json)" 0
+  _fake_cli niri 'error connecting to the niri socket' 1
+  detect_compositor
+  [ "$COMPOSITOR" = "hypr" ]
+  export KDE_FULL_SESSION="1"
+  detect_compositor
+  [ "$COMPOSITOR" = "kde" ]
+}
+
+@test "kde_hint_does_not_decide" {
+  # Spec scenario "Hint never decides alone": XDG_CURRENT_DESKTOP names KDE
+  # (kde ordered first) but kscreen-doctor SPYs then answers rc=1 plain
+  # text (wrong session). The hint may ORDER kde into the candidate set —
+  # the probe must fire (spy log non-empty) — yet the DECISION follows the
+  # probes: hypr's valid JSON wins.
+  _setup_fakebin
+  export XDG_CURRENT_DESKTOP="KDE"
+  local spy="${BATS_TEST_TMPDIR}/kscreen.spy"
+  : > "$spy"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "%s"\nexit 1\n' "$spy" \
+    > "${FAKEBIN}/kscreen-doctor"
+  chmod +x "${FAKEBIN}/kscreen-doctor"
+  _fake_cli hyprctl "$(_hypr_monitors_json)" 0
+  _fake_cli niri 'error connecting to the niri socket' 1
+  run bash -c 'set -euo pipefail
+    source "$1"
+    detect_compositor
+    printf "COMPOSITOR=%s" "$COMPOSITOR"' _ "${LIB_FILE}"
+  [ "$status" -eq 0 ]
+  [ "$output" = "COMPOSITOR=hypr" ]
+  [ -s "$spy" ] || fail "kde hint never even ordered kscreen-doctor into the candidate set"
+}
+
+@test "kde_probe_failure_no_crash" {
+  # Spec scenario "Wrong-session probe failure does not crash strict mode":
+  # KDE hints present, kscreen-doctor answers rc=1 plain text (the NORMAL
+  # foreign-session state) under set -euo pipefail. The failed probe must
+  # neither abort detection nor suppress the remaining candidates; the
+  # result follows the probes (none) with EXACTLY one WARN.
+  _setup_fakebin
+  local spy="${BATS_TEST_TMPDIR}/kscreen.spy"
+  : > "$spy"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "%s"\nexit 1\n' "$spy" \
+    > "${FAKEBIN}/kscreen-doctor"
+  chmod +x "${FAKEBIN}/kscreen-doctor"
+  _fake_cli hyprctl 'HYPRLAND_INSTANCE_SIGNATURE not set! (is hyprland running?)' 1
+  _fake_cli niri 'error connecting to the niri socket' 1
+  export KDE_FULL_SESSION="1" KDE_SESSION_VERSION="6"
+  export MSG_COMPOSITOR_NONE="TEST-MSG-NONE"
+  local warn_log="${BATS_TEST_TMPDIR}/warn.log"
+  : > "${warn_log}"
+  export _WARN_LOG="${warn_log}"
+  run bash -c 'set -euo pipefail
+    source "$1"
+    log_event() { printf "%s\t%s\n" "$1" "$2" >> "${_WARN_LOG}"; }
+    detect_compositor
+    printf "COMPOSITOR=%s" "$COMPOSITOR"' _ "${LIB_FILE}"
+  [ "$status" -eq 0 ]
+  [ "$output" = "COMPOSITOR=none" ]
+  [ "$(grep -c . "${warn_log}")" = "1" ]
+  grep -q "$(printf 'WARN\tTEST-MSG-NONE')" "${warn_log}"
+  [ -s "$spy" ] || fail "kscreen-doctor was never probed (kde not in the candidate set)"
 }
 
 @test "wrong_compositor_cli_warn_degrade_no_abort" {
@@ -285,6 +380,113 @@ _hypr_clients_json()  { cat "${TESTS_DIR}/fixtures/compositor/hypr-clients.json"
   [ "$(printf '%s' "$canon" | jq '. | length')" = "3" ]
 }
 
+@test "kde_fixture_to_canonical_enabled_only" {
+  # Spec scenario "Synthetic fixture parses enabled-only to canonical" over
+  # the FROZEN doctor text: exactly the enabled outputs (DP-1 + DP-2);
+  # disabled eDP-1 excluded although doctor reports its geometry. DP-2's
+  # x/y/w/h are the Geometry values VERBATIM (2560,0 1536x960 — already
+  # LOGICAL post-scale 1.25; never recomputed from the 1920x1200 mode) and
+  # scale passes through as-is. ws_ref=null everywhere (kscreen-doctor
+  # cannot report workspaces -> PREFERRED_WS passthrough), desc always
+  # non-empty (menu filters (.desc // "") != ""), order = logical x.
+  COMPOSITOR=kde
+  _PROBE_TEXT_KDE="$(_kde_doctor_text)"
+  local canon
+  canon=$(get_monitors_json)
+  [ "$(printf '%s' "$canon" | jq '. | length')" = "2" ]
+  [ "$(printf '%s' "$canon" | jq -r '[.[].id] | @csv')" = '"DP-1","DP-2"' ]
+  [ "$(printf '%s' "$canon" | jq '[.[].id] | index("eDP-1")')" = "null" ]
+  [ "$(printf '%s' "$canon" | jq -r '.[0].w')" = "2560" ]
+  [ "$(printf '%s' "$canon" | jq -r '.[0].h')" = "1440" ]
+  [ "$(printf '%s' "$canon" | jq '.[0].scale == 1')" = "true" ]
+  [ "$(printf '%s' "$canon" | jq -r '.[1].x')" = "2560" ]
+  [ "$(printf '%s' "$canon" | jq -r '.[1].y')" = "0" ]
+  [ "$(printf '%s' "$canon" | jq -r '.[1].w')" = "1536" ]
+  [ "$(printf '%s' "$canon" | jq -r '.[1].h')" = "960" ]
+  [ "$(printf '%s' "$canon" | jq '.[1].scale == 1.25')" = "true" ]
+  [ "$(printf '%s' "$canon" | jq '[.[].ws_ref] | all(. == null)')" = "true" ]
+  [ "$(printf '%s' "$canon" | jq '[.[].desc] | all(length > 0)')" = "true" ]
+  [ "$(printf '%s' "$canon" | jq -r '.[0].id')" = "DP-1" ]
+}
+
+@test "kde_unparsable_scale_degrades" {
+  # Spec scenario "Unparsable scale degrades instead of aborting": one
+  # output's Scale line is garbage; under set -euo pipefail the adapter
+  # logs EXACTLY one WARN, keeps that output at scale 1 (100% — the
+  # compute_dpi_flags precedent), and leaves the sibling untouched.
+  local bad="${BATS_TEST_TMPDIR}/kde-doctor-bad-scale.txt"
+  sed 's/Scale: 1.25/Scale: garbage/' \
+    "${TESTS_DIR}/fixtures/compositor/kde-outputs-doctor.txt" > "$bad"
+  local warn_log="${BATS_TEST_TMPDIR}/warn.log"
+  : > "${warn_log}"
+  export _WARN_LOG="${warn_log}"
+  run bash -c 'set -euo pipefail
+    source "$1"
+    log_event() { printf "%s\t%s\n" "$1" "$2" >> "${_WARN_LOG}"; }
+    COMPOSITOR=kde
+    _PROBE_TEXT_KDE=$(cat "$2")
+    printf "%s" "$(get_monitors_json)"' _ "${LIB_FILE}" "$bad"
+  [ "$status" -eq 0 ]
+  [ "$(printf '%s' "$output" | jq '. | length')" = "2" ]
+  [ "$(printf '%s' "$output" | jq '.[1].scale == 1')" = "true" ]
+  [ "$(printf '%s' "$output" | jq '.[0].scale == 1')" = "true" ]
+  [ "$(printf '%s' "$output" | jq -r '.[1].w')" = "1536" ]
+  [ "$(grep -c 'unparsable monitor scale' "${warn_log}")" = "1" ]
+}
+
+@test "hypr_disabled_monitor_excluded" {
+  # Spec scenario "Disabled hypr monitor excluded": the raw hypr
+  # `disabled:true` marker excludes the entry; the frozen fixture (no
+  # disabled field anywhere) keeps the established canonical output
+  # byte-identical — the filter is defensive, not behavioral (no change).
+  COMPOSITOR=hypr
+  hyprctl() { _hypr_monitors_json; }
+  local canon
+  canon=$(get_monitors_json)
+  [ "$(printf '%s' "$canon" | jq '. | length')" = "3" ]
+  [ "$(printf '%s' "$canon" | jq -r '[.[].id] | @csv')" = "0,1,2" ]
+  local disabled
+  disabled=$(jq '[.[] | (if .id == 1 then .disabled = true else . end)]' \
+    "${TESTS_DIR}/fixtures/compositor/hypr-monitors.json")
+  _CANON_MONITORS=""
+  hyprctl() { printf '%s' "$disabled"; }
+  canon=$(get_monitors_json)
+  [ "$(printf '%s' "$canon" | jq -r '[.[].id] | @csv')" = "0,2" ]
+  [ "$(printf '%s' "$canon" | jq -r '.[1].x')" = "4480" ]
+}
+
+@test "niri_inactive_output_excluded" {
+  # Spec scenario "Inactive niri output excluded": an output entry WITHOUT
+  # a logical block (the off/inactive shape) is excluded, and the
+  # deterministic logical-(x,y) order of the survivors is intact. Without
+  # the defensive filter the raw adapter poisons the WHOLE model (jq
+  # "Cannot index null" -> [] for every output), so the frozen fixture is
+  # asserted unchanged too.
+  COMPOSITOR=niri
+  niri() {
+    case "$3" in
+      outputs)     _niri_outputs_json ;;
+      workspaces)  _niri_workspaces_json ;;
+    esac
+  }
+  local canon
+  canon=$(get_monitors_json)
+  [ "$(printf '%s' "$canon" | jq '. | length')" = "3" ]
+  local stripped
+  stripped=$(jq 'del(."DP-7".logical)' \
+    "${TESTS_DIR}/fixtures/compositor/niri-outputs.json")
+  niri() {
+    case "$3" in
+      outputs)     printf '%s' "$stripped" ;;
+      workspaces)  _niri_workspaces_json ;;
+    esac
+  }
+  _CANON_MONITORS=""
+  canon=$(get_monitors_json)
+  [ "$(printf '%s' "$canon" | jq -r '[.[].id] | @csv')" = '"DP-3","DP-8"' ]
+  [ "$(printf '%s' "$canon" | jq -r '.[1].x')" = "1920" ]
+}
+
 # ============================================================================
 # Structural (spec: compositor-backends::hypr-owns-/scale; tasks 1.10/2.6)
 # — the two structural twins (/scale guard + niri action-form guard) moved
@@ -332,11 +534,14 @@ _hypr_clients_json()  { cat "${TESTS_DIR}/fixtures/compositor/hypr-clients.json"
   run bash -c "grep -vE '^[[:space:]]*#' '$engine' | grep -cE '^[[:space:]]*require_cmd (hyprctl|niri)[[:space:]]'"
   [ "$status" -ne 0 ] || fail "grep rc semantics"
   assert_output "0"
-  # The conditional (post-detection) forms exist for both backends.
+  # The conditional (post-detection) forms exist for all three backends
+  # (monitor-layout-menu PR1 added the kde arm).
   grep -qF 'hypr) require_cmd hyprctl hyprland' "$engine" \
     || fail "no detection-conditional require_cmd for hyprctl (D7)"
   grep -qF 'niri) require_cmd niri niri' "$engine" \
     || fail "no detection-conditional require_cmd for niri (D7)"
+  grep -qF 'kde) require_cmd kscreen-doctor libkscreen' "$engine" \
+    || fail "no detection-conditional require_cmd for kscreen-doctor (kde backend)"
 }
 
 @test "none_mode_skips_menu_and_pin" {

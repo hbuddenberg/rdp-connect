@@ -70,6 +70,48 @@ _sudo_spy() {
   fi
 }
 
+@test "kde_only_satisfies_compositor_dep" {
+  # Spec (monitor-layout-menu, compositor-backends delta — "Detection gains
+  # the kde candidate"): KDE Plasma hosts are a first-class backend —
+  # kscreen-doctor alone satisfies the compositor dependency; no hyprland/
+  # niri/libkscreen install attempt at all (mirror of
+  # niri_only_satisfies_compositor_dep).
+  _fake_env xfreerdp3 jq flock notify-send wofi kscreen-doctor   # hyprctl + niri deliberately ABSENT
+  _sudo_spy
+  run bash -c '
+    set -euo pipefail
+    export PATH="'""${FAKEBIN}""'"
+    # shellcheck source=/dev/null
+    source "'""${REPO_ROOT}""'/install-rdp-framework.sh"
+    install_deps pacman
+  '
+  [ "$status" -eq 0 ] || fail "install_deps failed on a kde-only host: $output"
+  [ ! -s "$SPYLOG" ] || fail "package manager invoked on kde-only host: $(cat "$SPYLOG")"
+  if [[ "$output" == *"hyprland"* ]]; then
+    fail "compositor install attempt on kde-only host: $output"
+  fi
+}
+
+@test "kde_only_satisfies_compositor_dep_apt_no_warn" {
+  # apt arm: a kde-only host must NOT trigger the degraded none-mode
+  # warning either — the compositor OR-check covers all three backends;
+  # the WARNING text is reserved for hosts with NO compositor at all.
+  _fake_env xfreerdp3 jq flock notify-send wofi kscreen-doctor
+  _sudo_spy
+  run bash -c '
+    set -euo pipefail
+    export PATH="'""${FAKEBIN}""'"
+    # shellcheck source=/dev/null
+    source "'""${REPO_ROOT}""'/install-rdp-framework.sh"
+    install_deps apt
+  '
+  [ "$status" -eq 0 ] || fail "install_deps failed on a kde-only host (apt): $output"
+  [ ! -s "$SPYLOG" ] || fail "apt invoked on kde-only host: $(cat "$SPYLOG")"
+  if [[ "$output" == *"WARNING"* ]]; then
+    fail "none-mode warning on a kde-only host: $output"
+  fi
+}
+
 @test "no_compositor_installs_with_warn" {
   # Spec: neither hyprctl nor niri installed or installable (apt: hyprland
   # not in Debian main, niri not packaged) → the install still completes

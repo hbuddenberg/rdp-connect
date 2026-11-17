@@ -714,8 +714,9 @@ EOF_TUNABLES_BLOCK
 # ---------------------------------------------------------------------------
 # Compositor backend layer — compositor-aware change (design D1–D6)
 # ---------------------------------------------------------------------------
-# One canonical monitor model + dispatch wrappers for hyprland / niri and a
-# degraded `none` backend, so the engine can run under either compositor.
+# One canonical monitor model + dispatch wrappers for hyprland / niri / kde
+# and a degraded `none` backend, so the engine can run under either
+# compositor (or Plasma Wayland via kscreen-doctor; monitor-layout-menu).
 # Invariants (spec compositor-backends + engine-security):
 #   - detection is PROBE-decided (env hints only ORDER candidates) and never
 #     aborts the engine; every compositor query degrades with WARN;
@@ -725,15 +726,21 @@ EOF_TUNABLES_BLOCK
 
 # detect_compositor (D4)
 #
-# Sets COMPOSITOR ∈ {hypr, niri, none} and caches the winning probe's JSON in
-# _PROBE_JSON_HYPR / _PROBE_JSON_NIRI (consumed by the monitor adapters and
-# get_dpi_scale — ≤1 IPC per query type per run).
+# Sets COMPOSITOR ∈ {hypr, niri, kde, none} and caches the winning probe's
+# payload in _PROBE_JSON_HYPR / _PROBE_JSON_NIRI (JSON) and _PROBE_TEXT_KDE
+# (text — consumed by the monitor adapters and get_dpi_scale — ≤1 IPC per
+# query type per run).
 #
 # Candidates are hint-ORDERED but probe-DECIDED: exit code alone never
 # decides, because BOTH CLIs answer rc=1 with plain text on the wrong
-# compositor (live-probed). The probe is connectivity + JSON-validity:
-#   timeout 2 hyprctl monitors -j | jq -e .
-#   timeout 2 niri msg --json outputs  | jq -e .
+# compositor (live-probed). The probe is connectivity + validity:
+#   timeout 2 hyprctl monitors -j | jq -e .          (JSON validity)
+#   timeout 2 niri msg --json outputs  | jq -e .     (JSON validity)
+#   timeout 5 kscreen-doctor -o + text-shape marker  (rc=0 + an 'Output: '
+#     marker — kscreen-doctor -o is human TEXT, never JSON (monitor-layout-
+#     menu T3 research); `timeout` is MANDATORY here, the binary can hang
+#     on a null config. The marker survives doctor.cpp's unconditional ANSI
+#     coloring: the escapes wrap only the value tokens, not the anchor.)
 # `timeout 2` bounds a hung socket; `jq -e .` rejects plain text; the rc is
 # captured in an `if` (pipefail-safe, no `|| true` on the probe). A missing
 # CLI is skipped via command -v.
@@ -747,14 +754,18 @@ detect_compositor() {
   local c _out='' _seen=''
   local -a _cands=() _ordered=()
   # env hints (ORDER only — never decide): strongest socket/signature hints
-  # first, then the desktop-name hint, then both defaults.
+  # first, then the KDE session markers (non-empty check — KDE_FULL_SESSION
+  # is not always "true"), then the desktop-name hint, then all defaults.
   [ -n "${NIRI_SOCKET:-}" ] && _cands+=(niri)
   [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] && _cands+=(hypr)
+  [ -n "${KDE_FULL_SESSION:-}" ] && _cands+=(kde)
+  [ -n "${KDE_SESSION_VERSION:-}" ] && _cands+=(kde)
   case "${XDG_CURRENT_DESKTOP:-}" in
     *[Nn]iri*) _cands+=(niri) ;;
     *[Hh]ypr*) _cands+=(hypr) ;;
+    *[Kk][Dd][Ee]*|*[Pp]lasma*) _cands+=(kde) ;;
   esac
-  _cands+=(hypr niri)
+  _cands+=(hypr niri kde)
   for c in "${_cands[@]}"; do
     # dedupe, preserving hint order
     [[ ";${_seen};" == *";$c;"* ]] || { _ordered+=("$c"); _seen="${_seen};$c"; }
@@ -781,9 +792,23 @@ detect_compositor() {
           return 0
         fi
         ;;
+      kde)
+        command -v kscreen-doctor &>/dev/null || continue
+        # rc captured in the `if` (strict-mode safe); the text-shape marker
+        # is the validity check (the kde probe is NEVER a jq -e . pipe).
+        # Bash string match, no pipe: no SIGPIPE early-exit flakiness, and
+        # ANSI escapes cannot hide the anchor.
+        if _out=$(timeout 5 kscreen-doctor -o 2>/dev/null) \
+           && [[ "$_out" == *'Output: '* ]]; then
+          COMPOSITOR=kde
+          # shellcheck disable=SC2034  # probe cache read by _monitors_kde
+          _PROBE_TEXT_KDE="$_out"
+          return 0
+        fi
+        ;;
     esac
   done
-  log_event "WARN" "${MSG_COMPOSITOR_NONE:-No compositor responded (Hyprland/Niri). Degraded mode: /f, DPI 100%, no workspace pinning or monitor menu.}"
+  log_event "WARN" "${MSG_COMPOSITOR_NONE:-No compositor responded (Hyprland/Niri/KDE). Degraded mode: /f, DPI 100%, no workspace pinning or monitor menu.}"
   return 0
 }
 
@@ -810,6 +835,7 @@ _monitors_hypr() {
   fi
   printf '%s' "$raw" | jq -c '
     [ .[]
+      | select((.disabled // false) | not)
       | { id:   .id,
           desc: .description,
           x:    .x,
@@ -849,6 +875,7 @@ _monitors_niri() {
   printf '%s' "$out_raw" | jq -c --arg ws "$ws_raw" '
     ($ws | fromjson) as $wsj
     | [ to_entries[]
+        | select((.value.logical // null) != null)
         | . as $e
         | { id:   $e.key,
             desc: (($e.value.make   // "")
@@ -867,6 +894,121 @@ _monitors_niri() {
   ' 2>/dev/null || printf '[]'
 }
 
+# _monitors_kde — canonical model from the kscreen-doctor -o TEXT
+# (monitor-layout-menu PR1; KDE Plasma Wayland, T3 research — libkscreen
+# doctor.cpp sources + frozen synthetic fixtures; the LIVE Plasma gate is
+# deferred as an MV and must not block this parse contract).
+#
+# Input: the DETECTION probe's cached text (_PROBE_TEXT_KDE) or a fresh
+# fetch — `timeout 5 kscreen-doctor -o`, timeout MANDATORY on EVERY
+# kscreen-doctor call (it can hang on a null config).
+#
+# doctor.cpp emits ANSI color escapes UNCONDITIONALLY (no isatty check), so
+# the parser strips ESC [ 0-9;* m FIRST, then anchors each block on
+#   ^Output: <n> <name> <uuid> enabled|disabled connected priority <n> <type>
+# Mapping (spec compositor-backends::kde backend):
+#   id      = output NAME (stable selection token, like niri — e.g. "DP-2")
+#   desc    = "<type> <name>" (deterministic, never empty — the menu filters
+#             (.desc // "") != "")
+#   x/y/w/h = the Geometry: values VERBATIM — already LOGICAL post-scale,
+#             post-rotation (KWin rounds its own way: 1280x800@0.9 →
+#             1423x889). NEVER recomputed from the mode — structurally
+#             guarded by niri-api.bats::scale_conversion_only_in_hypr_adapter.
+#   scale   = the Scale: float AS-IS; unparsable → one WARN + 1 (100%, the
+#             compute_dpi_flags precedent) — degrades, never aborts.
+#   ws_ref  = null — kscreen-doctor cannot report workspaces; null degrades
+#             to the existing PREFERRED_WS passthrough.
+# EXCLUDED: disabled outputs (doctor still reports their geometry, but it
+#   is meaningless for placement) and mirrored outputs (replication
+#   source:N with N>0 — a clone sharing another output's geometry; S2:
+#   active outputs only).
+# Ordering: sort_by(.x, .y) — the documented deterministic logical order.
+# Malformed input → [] (value fallback, same as the other adapters); ONE
+# output with unparsable geometry is WARN+skipped so a single bad entry
+# cannot blank the whole model (and never aborts under strict mode).
+_monitors_kde() {
+  local raw rows entry
+  if [ -n "${_PROBE_TEXT_KDE:-}" ]; then
+    raw="$_PROBE_TEXT_KDE"
+  else
+    raw=$(timeout 5 kscreen-doctor -o 2>/dev/null) || raw=''
+  fi
+  # Strip the unconditional ANSI coloring before any anchoring.
+  raw=$(printf '%s' "$raw" | sed $'s/\033\[[0-9;]*m//g') || raw=''
+  # One TSV row per ENABLED, non-mirrored output:
+  #   name <TAB> type <TAB> x <TAB> y <TAB> w <TAB> h <TAB> scale_raw
+  # (scale_raw may be empty — validated on the bash side below).
+  rows=$(printf '%s' "$raw" | awk '
+    function flush() {
+      if (name != "" && status == "enabled" && repl == 0)
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", name, otype, gx, gy, gw, gh, sc
+      name=""; status=""; otype=""; repl=0; gx=""; gy=""; gw=""; gh=""; sc=""
+    }
+    /^Output: / {
+      flush()
+      name=$3; status=$5; otype=$NF
+      next
+    }
+    /replication[[:space:]]+source:[0-9]/ {
+      match($0, /source:[0-9]+/)
+      repl = substr($0, RSTART+7, RLENGTH-7) + 0
+      next
+    }
+    /^[[:space:]]*Geometry:/ {
+      if (match($0, /-?[0-9]+,-?[0-9]+[[:space:]]+[0-9]+x[0-9]+/)) {
+        s = substr($0, RSTART, RLENGTH)
+        split(s, a, /[[:space:]]+/)
+        split(a[1], p, /,/)
+        split(a[2], q, /x/)
+        gx=p[1]; gy=p[2]; gw=q[1]; gh=q[2]
+      }
+      next
+    }
+    /^[[:space:]]*Scale:/ {
+      if (match($0, /[0-9]+([.][0-9]+)?/)) sc = substr($0, RSTART, RLENGTH)
+      next
+    }
+    END { flush() }
+  ') || rows=''
+  local -a entries=()
+  local name otype x y w h sc sc_out desc
+  while IFS=$'\t' read -r name otype x y w h sc; do
+    [ -n "$name" ] || continue
+    # Geometry must be clean integers (origins may be negative): a bad
+    # entry is WARN+skipped — an output with unknown geometry must never
+    # reach the placement math.
+    if ! [[ "$x" =~ ^-?[0-9]+$ && "$y" =~ ^-?[0-9]+$ && "$w" =~ ^[0-9]+$ && "$h" =~ ^[0-9]+$ ]]; then
+      log_event "WARN" "unparsable kscreen-doctor geometry for output '${name}'; skipping it"
+      continue
+    fi
+    # Scale: float as-is; unparsable → one WARN + 1 (100% — spec degrade,
+    # never an abort under strict mode).
+    sc_out=1
+    if [[ "$sc" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+      sc_out="$sc"
+    else
+      log_event "WARN" "unparsable monitor scale '${sc:-<missing>}'; defaulting to 100%"
+    fi
+    if [ -n "$otype" ]; then desc="${otype} ${name}"; else desc="$name"; fi
+    # Strings via --arg; numerics via --argjson ONLY after the strict
+    # regex allowlist above (parse_env_safe spirit — nothing here is ever
+    # interpreted as shell or jq code).
+    entry=$(jq -cn --arg id "$name" --arg desc "$desc" \
+      --argjson x "$x" --argjson y "$y" --argjson w "$w" --argjson h "$h" \
+      --argjson scale "$sc_out" \
+      '{id:$id,desc:$desc,x:$x,y:$y,w:$w,h:$h,scale:$scale,ws_ref:null}') || entry=''
+    # if/then/fi (not `[ ] && append`): the loop body must return rc 0 even
+    # on the skip path — a trailing rc 1 under set -e would abort the
+    # caller (same trap tests/verbose-mode.bats pins for log_event).
+    if [ -n "$entry" ]; then entries+=("$entry"); fi
+  done <<< "$rows"
+  if [ "${#entries[@]}" -gt 0 ]; then
+    printf '%s\n' "${entries[@]}" | jq -cs 'sort_by(.x, .y)' || printf '[]'
+  else
+    printf '[]'
+  fi
+}
+
 # get_monitors_json (D1) — ONE canonical logical array, any backend
 #
 # Prints the canonical array and caches it in _CANON_MONITORS (lazy — D4:
@@ -880,6 +1022,7 @@ get_monitors_json() {
   local canon=''
   case "${COMPOSITOR:-}" in
     niri)    canon=$(_monitors_niri) || canon='' ;;
+    kde)     canon=$(_monitors_kde)  || canon='' ;;
     none)    canon='[]' ;;
     ''|hypr) canon=$(_monitors_hypr) || canon='' ;;
     *)       canon='[]' ;;
@@ -904,6 +1047,7 @@ get_monitors_json() {
 get_dpi_scale() {
   case "${COMPOSITOR:-}" in
     niri) get_monitors_json ;;
+    kde)  get_monitors_json ;;
     none) printf '' ;;
     ''|hypr)
       if [ -n "${_PROBE_JSON_HYPR:-}" ]; then

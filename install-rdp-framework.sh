@@ -59,6 +59,7 @@ pkg_for() {
                 rofi)        printf '%s' rofi ;;
                 hyprctl)     printf '%s' hyprland ;;
                 niri)        printf '%s' niri ;;
+                kscreen-doctor) printf '%s' libkscreen ;;
                 shellcheck)  printf '%s' shellcheck ;;
             esac ;;
         apt)
@@ -70,6 +71,7 @@ pkg_for() {
                 wofi)        printf '%s' wofi ;;
                 rofi)        printf '%s' rofi ;;
                 hyprctl)     printf '%s' hyprland ;;
+                kscreen-doctor) printf '%s' libkscreen-bin ;;
                 shellcheck)  printf '%s' shellcheck ;;
             esac ;;
         dnf)
@@ -81,6 +83,7 @@ pkg_for() {
                 wofi)        printf '%s' wofi ;;
                 rofi)        printf '%s' rofi ;;
                 hyprctl)     printf '%s' hyprland ;;
+                kscreen-doctor) printf '%s' libkscreen-bin ;;
                 shellcheck)  printf '%s' shellcheck ;;
             esac ;;
     esac
@@ -107,27 +110,29 @@ install_deps() {
         missing+=("$(pkg_for "$pkgr" wofi)")
     fi
 
-    # Compositor OR-check (compositor-aware change): the engine detects its
-    # compositor at runtime and runs under Hyprland OR niri — the dependency
-    # is satisfied when EITHER CLI is already present. When neither is:
+    # Compositor OR-check (compositor-aware change + monitor-layout-menu): the
+    # engine detects its compositor at runtime and runs under Hyprland, OR
+    # niri, OR KDE Plasma (kscreen-doctor) — the dependency is satisfied when
+    # ANY of the three CLIs is already present. When none is:
     #   - pacman/dnf: install the first compositor package the manager
     #     actually carries (hyprland, else niri) via the normal missing list;
     #   - apt: hyprland may not be in Debian main and niri is not packaged —
     #     warn loudly but do NOT fail the install; the engine degrades to
     #     the none mode at runtime (compositor-backends D9: /f, DPI 100%,
     #     no workspace pinning or monitor menu).
-    if ! command -v hyprctl &>/dev/null && ! command -v niri &>/dev/null; then
+    if ! command -v hyprctl &>/dev/null && ! command -v niri &>/dev/null \
+       && ! command -v kscreen-doctor &>/dev/null; then
         if [ "$pkgr" == "apt" ]; then
-            echo "⚠ WARNING: neither hyprctl (hyprland) nor niri found, and apt may not carry them."
+            echo "⚠ WARNING: none of hyprctl (hyprland), niri, nor kscreen-doctor (KDE) found; apt may not carry them."
             echo "  Continuing in degraded none mode: /f fullscreen, DPI 100%, no workspace pinning or monitor menu."
-            echo "  Install one manually: sudo apt install hyprland  ·  niri: https://github.com/YaLTeR/niri"
+            echo "  Install one manually: sudo apt install hyprland  ·  niri: https://github.com/YaLTeR/niri  ·  kscreen-doctor: sudo apt install libkscreen-bin"
         else
             _cand="$(pkg_for "$pkgr" hyprctl)"
             [ -z "$_cand" ] && _cand="$(pkg_for "$pkgr" niri)"
             if [ -n "$_cand" ]; then
                 missing+=("$_cand")
             else
-                echo "⚠ WARNING: no compositor package (hyprland/niri) available from $pkgr — continuing in degraded none mode."
+                echo "⚠ WARNING: no compositor package (hyprland/niri/libkscreen) available from $pkgr — continuing in degraded none mode."
             fi
         fi
     fi

@@ -253,6 +253,7 @@ detect_compositor
 case "${COMPOSITOR:-}" in
     hypr) require_cmd hyprctl hyprland ;;
     niri) require_cmd niri niri ;;
+    kde) require_cmd kscreen-doctor libkscreen ;;
     none) : ;;
 esac
 

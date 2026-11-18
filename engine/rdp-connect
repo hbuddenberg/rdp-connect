@@ -1771,7 +1771,7 @@ if [ "${COMPOSITOR:-}" != "none" ]; then
                 dispatch_move_to_ws "$_S7_WS"
                 log_event "INFO" "Ventana $WM_CLASS movida al workspace final de $_S7_TARGET ($_S7_WS)." 2>/dev/null || true
             else
-                log_event "WARN" "Ventana $WM_CLASS: workspace final de $_S7_TARGET no resuelto; se mantiene en el monitor seleccionado." 2>/dev/null || true
+                log_event "WARN" "Ventana $WM_CLASS: workspace final de $_S7_TARGET no resuelto (¿cambió el nombre del monitor? actualizá la pantalla elegida en el menú); la ventana queda donde abrió." 2>/dev/null || true
             fi
             unset _S7_WS
         elif [ -n "${_EFF_WS:-}" ]; then

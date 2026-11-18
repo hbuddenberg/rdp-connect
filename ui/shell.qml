@@ -97,20 +97,22 @@ PanelWindow {
                     if (json.theme.accent) root.colAccent = json.theme.accent;
                     if (json.theme.muted) root.colMuted = json.theme.muted;
                 }
-                if (json.profiles && json.profiles.length > 0) {
-                    root.profiles = json.profiles;
-                    root.selectProfile(0);
-                }
+                // T10-A (L11): LIVE monitors are loaded FIRST so the
+                // profile's stored monitor tokens can be resolved against
+                // them in selectProfile (the old order applied the profile
+                // selection with an empty monitor list, then clobbered it
+                // by marking EVERY monitor selected).
                 if (json.monitors) {
                     root.monitors = json.monitors;
-                    var m = {};
-                    for (var i = 0; i < json.monitors.length; i++) {
-                        m[json.monitors[i].id] = true;
-                    }
-                    root.checkedMonitors = m;
                 }
                 if (json.modes) {
                     root.outputModes = json.modes;
+                }
+                if (json.profiles && json.profiles.length > 0) {
+                    root.profiles = json.profiles;
+                    root.selectProfile(0);
+                } else {
+                    root.checkedMonitors = root.resolveProfileMonitors([]);
                 }
             } catch (e) {
                 console.log("Error parsing RDP data JSON: " + e);
@@ -129,17 +131,76 @@ PanelWindow {
         root.optWebcam = (p.webcam === 1);
         root.optFullscreen = (p.fullscreen !== 0);
         root.optSmartSizing = (p.smart_sizing === 1);
-        root.optMultimon = (p.multimon === 1 || p.monitor_mode === "multi" || (p.monitors && p.monitors.length > 1));
         root.optClient = (p.client && p.client.length > 0) ? p.client : "x11";
         root.optExtraArgs = "";
 
-        if (p.monitors && Array.isArray(p.monitors) && p.monitors.length > 0) {
-            var m = {};
-            for (var i = 0; i < p.monitors.length; i++) {
-                m[p.monitors[i]] = true;
-            }
-            root.checkedMonitors = m;
+        // T10-A (L11): the profile's stored monitor tokens are resolved
+        // against the LIVE monitors; unresolved (stale port names such as
+        // DP-2 after a re-enumeration) are DROPPED, never kept as phantom
+        // selected ids. optMultimon follows the RESOLVED selection count.
+        var resolvedSel = root.resolveProfileMonitors(p.monitors);
+        root.checkedMonitors = resolvedSel;
+        var selCount = 0;
+        for (var rk in resolvedSel) { if (resolvedSel[rk]) selCount++; }
+        root.optMultimon = (selCount > 1);
+    }
+
+    // T10-A (L11): resolve ONE stored monitor token against the live
+    // monitors: exact id, else a case-insensitive substring of the
+    // canonical desc (which carries make/model/SERIAL — the stable token
+    // the engine now persists; same spirit as lib resolve_monitor_order).
+    // Returns the live id or "" when nothing (or more than one monitor)
+    // matches — an ambiguous token is dropped rather than guessed.
+    function resolveMonitorToken(tok) {
+        if (tok === undefined || tok === null) return "";
+        var t = String(tok).trim();
+        if (t === "") return "";
+        var mons = root.monitors || [];
+        for (var i = 0; i < mons.length; i++) {
+            if (mons[i] && String(mons[i].id) === t) return String(mons[i].id);
         }
+        var needle = t.toLowerCase();
+        var hit = "";
+        var hits = 0;
+        for (var j = 0; j < mons.length; j++) {
+            var d = (mons[j] && mons[j].desc) ? String(mons[j].desc).toLowerCase() : "";
+            if (d !== "" && d.indexOf(needle) !== -1) {
+                hit = String(mons[j].id);
+                hits++;
+            }
+        }
+        return hits === 1 ? hit : "";
+    }
+
+    // T10-A (L11): profile token list -> { liveId: true } map. Never
+    // contains an id absent from root.monitors. With NO resolvable token
+    // the default is the FIRST live monitor (monitors arrive sorted by x
+    // = leftmost) — never "all monitors".
+    function resolveProfileMonitors(tokens) {
+        var sel = {};
+        if (tokens && Array.isArray(tokens)) {
+            for (var i = 0; i < tokens.length; i++) {
+                var id = root.resolveMonitorToken(tokens[i]);
+                if (id !== "") sel[id] = true;
+            }
+        }
+        var any = false;
+        for (var k in sel) { any = true; break; }
+        if (!any && root.monitors && root.monitors.length > 0 && root.monitors[0]) {
+            sel[String(root.monitors[0].id)] = true;
+        }
+        return sel;
+    }
+
+    // T10-A (L11): the ids that are BOTH checked and live — the only
+    // ones that may count in the heading or be sent to the engine.
+    function liveCheckedIds() {
+        var out = [];
+        var mons = root.monitors || [];
+        for (var i = 0; i < mons.length; i++) {
+            if (mons[i] && root.checkedMonitors[mons[i].id]) out.push(String(mons[i].id));
+        }
+        return out;
     }
 
     // S9: map rectangle click = THE selection toggle (the PANTALLAS ACTIVAS
@@ -151,8 +212,7 @@ PanelWindow {
         var m = Object.assign({}, root.checkedMonitors);
         m[monId] = !m[monId];
         root.checkedMonitors = m;
-        var cnt = 0;
-        for (var k in m) { if (m[k]) cnt++; }
+        var cnt = root.liveCheckedIds().length;
         root.optMultimon = (cnt > 1);
     }
 
@@ -201,10 +261,9 @@ PanelWindow {
             return;
         }
         var p = profiles[selectedProfileIndex];
-        var monList = [];
-        for (var k in checkedMonitors) {
-            if (checkedMonitors[k]) monList.push(k);
-        }
+        // T10-A (L11): only LIVE checked ids are sent to the engine — a
+        // stale key in checkedMonitors can never reach MONITOR_ORDER.
+        var monList = root.liveCheckedIds();
 
         var res = {
             action: "connect",
@@ -821,10 +880,9 @@ PanelWindow {
                         // heading above the inline map.
                         readonly property string headingText: {
                             var n = root.monitors ? root.monitors.length : 0;
-                            var sel = 0;
-                            for (var k in root.checkedMonitors) {
-                                if (root.checkedMonitors[k]) sel++;
-                            }
+                            // T10-A (L11): count only LIVE checked ids — a
+                            // stale/phantom key can never inflate the count.
+                            var sel = root.liveCheckedIds().length;
                             return "PANTALLAS: " + n + " · " + sel + " seleccionadas";
                         }
 

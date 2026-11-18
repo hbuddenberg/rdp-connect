@@ -884,30 +884,55 @@ if [ -n "${QS_PROFILE:-}" ]; then
     [ -n "${QS_CLIENT:-}" ] && CLIENT="$QS_CLIENT" && _client_override="$QS_CLIENT" && set_profile_key "$ENV_FILE" "CLIENT" "$QS_CLIENT"
     [ -n "${QS_FULLSCREEN:-}" ] && FULLSCREEN="$QS_FULLSCREEN" && set_profile_key "$ENV_FILE" "FULLSCREEN" "$QS_FULLSCREEN"
     [ -n "${QS_SMART_SIZING:-}" ] && SMART_SIZING="$QS_SMART_SIZING" && set_profile_key "$ENV_FILE" "SMART_SIZING" "$QS_SMART_SIZING"
-    if [ "${QS_MULTIMON:-}" = "1" ]; then
-        MONITOR_MODE="multi"
-        set_profile_key "$ENV_FILE" "MONITOR_MODE" "multi"
+    if [ -n "$QS_MONITORS" ]; then
+        # T10 (L11): the selection is made on LIVE monitors, but output
+        # NAMES (DP-2, DP-5...) go stale when the compositor re-enumerates
+        # its ports — a persisted stale name later fails to resolve and the
+        # engine falls back to auto-detection = ALL monitors. Persist the
+        # STABLE token instead: the canonical `desc` (make/model/SERIAL,
+        # already resolvable by resolve_monitor_order). An id that cannot be
+        # mapped (no compositor, absent) keeps its raw token — degrade, no
+        # abort.
+        IFS=',' read -ra _qs_m_ids <<< "$QS_MONITORS"
+        _qs_canon=""
+        if [ "${COMPOSITOR:-}" != "none" ]; then
+            _qs_canon=$(get_monitors_json 2>/dev/null || true)
+        fi
+        _qs_tokens=()
+        for _qs_id in "${_qs_m_ids[@]}"; do
+            _qs_tok=""
+            if [ -n "${_qs_canon:-}" ]; then
+                _qs_tok=$(printf '%s' "$_qs_canon" | jq -r --arg id "$_qs_id" \
+                    '[.[] | select((.id | tostring) == $id) | .desc][0] // empty' 2>/dev/null || true)
+            fi
+            [ -z "$_qs_tok" ] && _qs_tok="$_qs_id"
+            _qs_tokens+=("$_qs_tok")
+        done
+        MONITOR_ORDER=$(IFS=,; printf '%s' "${_qs_tokens[*]}")
+        set_profile_key "$ENV_FILE" "MONITOR_ORDER" "$MONITOR_ORDER"
+        # Mode follows the SELECTION COUNT (never native /multimon, which
+        # SDL auto-detects over ALL monitors — CLI --multi-mon only, S8):
+        # 1 selected -> single; 2+ -> span of EXACTLY that subset.
+        if [ "${#_qs_m_ids[@]}" -eq 1 ]; then
+            MONITOR_ID="${_qs_tokens[0]}"
+            set_profile_key "$ENV_FILE" "MONITOR_ID" "$MONITOR_ID"
+            MONITOR_MODE="single"
+            set_profile_key "$ENV_FILE" "MONITOR_MODE" "single"
+        else
+            MONITOR_MODE="span"
+            set_profile_key "$ENV_FILE" "MONITOR_MODE" "span"
+        fi
+        unset _qs_m_ids _qs_canon _qs_tokens _qs_id _qs_tok
+    elif [ "${QS_MULTIMON:-}" = "1" ]; then
+        # No monitor list in the result but the UI asked for a multi-screen
+        # layout: span (never native /multimon). An ABSENT .multimon
+        # (QS_MULTIMON empty) matches neither branch and cannot force any
+        # mode (contract pinned in tests/qs-contract.bats).
+        MONITOR_MODE="span"
+        set_profile_key "$ENV_FILE" "MONITOR_MODE" "span"
     elif [ "${QS_MULTIMON:-}" = "0" ]; then
         MONITOR_MODE="single"
         set_profile_key "$ENV_FILE" "MONITOR_MODE" "single"
-    fi
-    if [ -n "$QS_MONITORS" ]; then
-        MONITOR_ORDER="$QS_MONITORS"
-        set_profile_key "$ENV_FILE" "MONITOR_ORDER" "$QS_MONITORS"
-        IFS=',' read -ra _qs_m_ids <<< "$QS_MONITORS"
-        if [ "${#_qs_m_ids[@]}" -eq 1 ]; then
-            MONITOR_ID="${_qs_m_ids[0]}"
-            set_profile_key "$ENV_FILE" "MONITOR_ID" "$MONITOR_ID"
-            if [ -z "${QS_MULTIMON:-}" ]; then
-                MONITOR_MODE="single"
-                set_profile_key "$ENV_FILE" "MONITOR_MODE" "single"
-            fi
-        else
-            if [ -z "${QS_MULTIMON:-}" ]; then
-                MONITOR_MODE="multi"
-                set_profile_key "$ENV_FILE" "MONITOR_MODE" "multi"
-            fi
-        fi
     fi
 fi
 
@@ -1475,8 +1500,9 @@ case "${MONITOR_MODE_OVERRIDE:-${MONITOR_MODE:-single}}" in
         # (ambiguous/missing description) degrades to auto-detection rather
         # than aborting the whole launch — same spirit as the canvas-math
         # fallback below.
+        _order_raw="$_order"
         if [ -n "$_order" ] && ! _order=$(resolve_monitor_order "$(get_monitors_json)" "$_order"); then
-            log_event "WARN" "Modo span: MONITOR_ORDER no se pudo resolver (id o descripción inválida/ambigua); usando detección automática."
+            log_event "WARN" "Modo span: MONITOR_ORDER no se pudo resolver (id o descripción inválida/ambigua); token(s) no resuelto(s): ${_order_raw}; usando detección automática (TODAS las pantallas)."
             _order=""
         fi
         if [ -n "$_order" ]; then
@@ -1551,8 +1577,9 @@ case "${MONITOR_MODE_OVERRIDE:-${MONITOR_MODE:-single}}" in
         # Tokens may be numeric hypr ids, niri output names, OR description
         # substrings — see resolve_monitor_order (lib). Resolution failure
         # degrades to auto-detection rather than aborting the launch.
+        _order_raw="$_order"
         if [ -n "$_order" ] && ! _order=$(resolve_monitor_order "$(get_monitors_json)" "$_order"); then
-            log_event "WARN" "Modo multi-monitor: MONITOR_ORDER no se pudo resolver (id o descripción inválida/ambigua); usando detección automática."
+            log_event "WARN" "Modo multi-monitor: MONITOR_ORDER no se pudo resolver (id o descripción inválida/ambigua); token(s) no resuelto(s): ${_order_raw}; usando detección automática (TODAS las pantallas)."
             _order=""
         fi
         if [ -n "$_order" ]; then

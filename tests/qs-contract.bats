@@ -127,8 +127,14 @@ _dispositivos_block() {
     [ "$n" = "1" ] || fail "optMultimon = (cnt > 1) found $n times (want exactly 1)"
     grep -qF 'root.optMultimon = (cnt > 1);' < <(grep -A8 'function toggleMonitorSelection' "$QML") \
         || fail "(cnt > 1) derivation does not live in the map toggle handler"
-    # selectProfile still seeds the derived value from the profile state.
-    grep -qF 'root.optMultimon = (p.multimon === 1' "$QML" || fail "profile-seeded optMultimon derivation missing"
+    # T10-A (L11): selectProfile seeds the derived value from the RESOLVED
+    # live selection count (stale stored tokens dropped) — NOT from the
+    # profile's stored multimon/monitor_mode (a profile saved as "multi" with
+    # a single real screen must not report multimon).
+    grep -qF 'root.optMultimon = (selCount > 1);' "$QML" || fail "resolved-selection optMultimon seed missing"
+    if grep -qF 'root.optMultimon = (p.multimon === 1' "$QML"; then
+        fail "selectProfile still seeds optMultimon from the profile's stored (possibly stale) multimon"
+    fi
     # Smart-sizing gating on the (auto-derived) value is untouched.
     grep -qF 'enabled: !root.optMultimon' "$QML" || fail "smart-sizing gating on optMultimon missing"
 }
@@ -363,26 +369,84 @@ _dispositivos_block() {
 }
 
 @test "engine_qs_multimon_only_consumed_when_nonempty" {
-    # S8 engine contract — PRESERVE test, green at HEAD (byte-identical to
-    # the pre-T5c pin).
+    # S8 engine contract, UPDATED by T10 (L11): an ABSENT .multimon can still
+    # never force a mode, but the QS path no longer maps ANY selection to
+    # native multi (SDL /multimon auto-detects ALL monitors — the live bug).
     [ -f "$ENGINE" ] || fail "engine/rdp-connect missing"
     # QS_MULTIMON is ASSIGNED in exactly two places: the empty init and the
-    # result-JSON read. Everywhere else it is only READ via "${QS_MULTIMON:-}",
-    # so off the QS path no override can ever fire.
+    # result-JSON read. Everywhere else it is only READ via "${QS_MULTIMON:-}".
     local n_assign
     n_assign=$(grep -c 'QS_MULTIMON=' "$ENGINE" || true)
     [ "$n_assign" = "2" ] || fail "QS_MULTIMON assignment sites changed (found $n_assign, want exactly 2: empty init + result-JSON read)"
     grep -qF 'QS_MULTIMON=""' "$ENGINE" || fail "QS_MULTIMON empty init missing"
     grep -F 'QS_MULTIMON=$(jq' "$ENGINE" | grep -qF '.multimon == true' || fail "QS_MULTIMON is not read from the result JSON .multimon key"
-    # The QS-path multi override is guarded: non-empty "1" → multi, "0" →
-    # single. An absent .multimon yields 0 (single), and an unconsumed/absent
-    # result leaves it empty so NEITHER branch fires — absent .multimon can
-    # never force the mode.
-    local guard_block n_multi
-    guard_block=$(awk '/QS_MULTIMON:-." = "1"/,/^    fi$/' "$ENGINE")
-    [ -n "$guard_block" ] || fail "guarded QS_MULTIMON consumption block not found"
-    n_multi=$(grep -cF 'MONITOR_MODE="multi"' <<< "$guard_block" || true)
-    [ "$n_multi" = "1" ] || fail "QS path must assign MONITOR_MODE=\"multi\" exactly once, inside the QS_MULTIMON=1 guard (found $n_multi)"
-    grep -qF 'MONITOR_MODE="single"' <<< "$guard_block" || fail "QS_MULTIMON=0 branch (single) missing"
-    grep -qF '= "0"' <<< "$guard_block" || fail "explicit QS_MULTIMON=0 guard missing"
+    local qs_block
+    qs_block=$(awk '/^if \[ -n "\$\{QS_PROFILE:-\}" \]; then$/,/^fi$/' "$ENGINE")
+    [ -n "$qs_block" ] || fail "QS result application block not found"
+    # T10: the QS path NEVER assigns native multi.
+    if grep -qF 'MONITOR_MODE="multi"' <<< "$qs_block"; then
+        fail "QS path still assigns MONITOR_MODE=multi (SDL /multimon = ALL monitors)"
+    fi
+    # Selection count decides: 1 -> single, 2+ -> span; QS_MULTIMON is only a
+    # fallback when NO monitor list came back (1 -> span, 0 -> single). Both
+    # fallbacks are GUARDED elifs, so an absent/empty QS_MULTIMON matches
+    # neither and cannot force any mode.
+    grep -qF 'MONITOR_MODE="span"' <<< "$qs_block" || fail "2+ selection must map to span"
+    grep -qF 'MONITOR_MODE="single"' <<< "$qs_block" || fail "single branch missing"
+    grep -qF 'elif [ "${QS_MULTIMON:-}" = "1" ]' <<< "$qs_block" || fail "guarded QS_MULTIMON=1 fallback missing"
+    grep -qF 'elif [ "${QS_MULTIMON:-}" = "0" ]' <<< "$qs_block" || fail "guarded QS_MULTIMON=0 fallback missing"
+}
+
+@test "engine_qs_persists_stable_desc_tokens_not_port_names" {
+    # T10 (L11): output NAMES go stale on re-enumeration; the QS path maps
+    # each selected id to its canonical desc (make/model/SERIAL) and persists
+    # THAT as MONITOR_ORDER / MONITOR_ID.
+    local qs_block
+    qs_block=$(awk '/^if \[ -n "\$\{QS_PROFILE:-\}" \]; then$/,/^fi$/' "$ENGINE")
+    [ -n "$qs_block" ] || fail "QS result application block not found"
+    grep -qF 'get_monitors_json' <<< "$qs_block" || fail "QS path does not consult the canonical model"
+    grep -qF '.desc' <<< "$qs_block" || fail "QS path does not map ids to canonical desc"
+    grep -qF 'MONITOR_ORDER=$(IFS=,; printf' <<< "$qs_block" || fail "MONITOR_ORDER is not built from the mapped tokens"
+    if grep -qF 'MONITOR_ORDER="$QS_MONITORS"' <<< "$qs_block"; then
+        fail "raw volatile QS_MONITORS names are still persisted"
+    fi
+}
+
+@test "engine_unresolved_order_warn_names_the_tokens" {
+    # T10-C: the auto-detection fallback WARN names the unresolved token(s)
+    # (and keeps the pre-existing 'no se pudo resolver' phrase).
+    local n
+    n=$(grep -c 'token(s) no resuelto(s): ${_order_raw}' "$ENGINE" || true)
+    [ "$n" = "2" ] || fail "span + multi fallback WARNs must both name the unresolved tokens (found $n)"
+    grep -F 'token(s) no resuelto(s)' "$ENGINE" | grep -qF 'no se pudo resolver' || fail "WARN lost the existing 'no se pudo resolver' phrase"
+}
+
+@test "qml_profile_monitor_tokens_resolve_against_live_monitors" {
+    # T10-A (L11): stale stored tokens (DP-2 after a re-enumeration) must be
+    # DROPPED, never become phantom selected ids; live monitors load BEFORE
+    # the profile; the monitors block no longer marks EVERY monitor selected;
+    # heading count + the sent monList derive only from live ids.
+    [ -f "$QML" ] || fail "ui/shell.qml missing"
+    grep -qF 'function resolveMonitorToken(tok)' "$QML" || fail "token resolver missing"
+    grep -qF 'function resolveProfileMonitors(tokens)' "$QML" || fail "profile monitor resolver missing"
+    grep -qF 'function liveCheckedIds()' "$QML" || fail "live-id filter missing"
+    grep -qF 'root.checkedMonitors = root.resolveProfileMonitors(' "$QML" || fail "default selection does not go through the resolver" 
+    grep -qF 'var resolvedSel = root.resolveProfileMonitors(p.monitors);' "$QML" || fail "selectProfile does not resolve the profile tokens"
+    # monitors are loaded before the profile is applied
+    local load_block pos_mon pos_prof
+    load_block=$(awk '/onLoaded: \{/,/catch \(e\)/' "$QML")
+    pos_mon=$(grep -n 'root.monitors = json.monitors;' <<< "$load_block" | head -1 | cut -d: -f1)
+    pos_prof=$(grep -n 'root.selectProfile(0);' <<< "$load_block" | head -1 | cut -d: -f1)
+    [ -n "$pos_mon" ] && [ -n "$pos_prof" ] && [ "$pos_mon" -lt "$pos_prof" ] \
+        || fail "live monitors must load BEFORE selectProfile(0)"
+    # no more select-everything clobber
+    if grep -qF 'm[json.monitors[i].id] = true;' "$QML"; then
+        fail "the data-load handler still marks EVERY monitor selected"
+    fi
+    # heading + monList use live ids only
+    grep -qF 'var monList = root.liveCheckedIds();' "$QML" || fail "doConnect does not filter monList by live ids"
+    grep -qF 'var sel = root.liveCheckedIds().length;' "$QML" || fail "heading count not filtered by live ids"
+    # unresolved tokens are never kept: the resolver returns "" and the
+    # map is built only from resolved ids
+    grep -qF 'if (id !== "") sel[id] = true;' "$QML" || fail "resolver output not filtered"
 }

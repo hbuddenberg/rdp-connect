@@ -1730,3 +1730,71 @@ dispatch_set_output_mode() {
   esac
   return 0
 }
+
+# sdl_monitor_ids_for — map SELECTED canonical monitors to the SDL client's
+# OWN monitor ids (monitor-layout-menu T10-G / L11).
+#
+# Why: sdl-freerdp3 numbers monitors itself (1-based) and, without
+# `/monitors:`, `/multimon` auto-detects ALL of them — so selecting 1-2
+# screens still opened windows on every screen (live: "Update size to
+# 6400x1440"). `sdl-freerdp3 /list:monitor` prints, per monitor:
+#     * [1] [DP-3 24"] 1920x1080<TAB>+0+0
+# This resolves each selected canonical id to its SDL id — by output name
+# (the 2nd bracket is either `DP-3 24"` on the x11 backend or `Make - Model -
+# DP-3` on the wayland backend; the canonical id is matched as the bracket
+# itself, its first word, or its last ` - ` segment), falling back to the
+# logical ORIGIN x,y — and returns the ids as csv ORDERED BY X
+# (physical left-to-right), never in selection order and never including a
+# monitor that was not selected.
+#
+# usage: sdl_monitor_ids_for <canonical_monitors_json> <selected_ids_csv>
+# stdout: "1,2" ; rc!=0 (and empty stdout) when the list is unavailable, a
+# selected monitor has no SDL match, or an input is empty — the caller
+# degrades (auto-detect + WARN), never aborts. The list is cached in
+# _SDL_MON_RAW (or pre-seeded via _PROBE_TEXT_SDL for tests); the live fetch
+# runs under `timeout` (a hung client must never block the launch).
+sdl_monitor_ids_for() {
+  local canon="${1:-}" csv="${2:-}" raw rows out
+  [ -n "$canon" ] && [ -n "$csv" ] || return 1
+  if [ -n "${_PROBE_TEXT_SDL:-}" ]; then
+    raw="$_PROBE_TEXT_SDL"
+  elif [ -n "${_SDL_MON_RAW:-}" ]; then
+    raw="$_SDL_MON_RAW"
+  else
+    # FreeRDP's listing commands print the list and then exit NON-ZERO
+    # (live: `sdl-freerdp3 /list:monitor` -> rc=255 after a valid listing),
+    # so the rc is deliberately ignored here and the OUTPUT is validated by
+    # the parse below instead. `timeout` still bounds a hung client.
+    #
+    # The listing MUST use the SAME video backend the launched client uses
+    # (engine: SDL_VIDEODRIVER=wayland). SDL numbers monitors per backend —
+    # live: the x11 (XWayland, DISPLAY set) listing gives DP-3=1 DP-8=2
+    # DP-7=3 while the wayland one gives DP-8=3 DP-3=4 DP-7=5 — so asking
+    # the wrong backend would hand the client the ids of OTHER monitors.
+    raw=$(SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-wayland}" timeout 8 sdl-freerdp3 /list:monitor 2>/dev/null || true)
+    [ -n "$raw" ] && _SDL_MON_RAW="$raw"
+  fi
+  [ -n "$raw" ] || return 1
+  # id <TAB> name <TAB> w <TAB> h <TAB> x <TAB> y  (x/y keep their sign)
+  rows=$(printf '%s\n' "$raw" | sed -nE \
+    's/^[[:space:]*]*\[([0-9]+)\][[:space:]]+\[([^]]*)\][[:space:]]+([0-9]+)x([0-9]+)[[:space:]]+([+-][0-9]+)([+-][0-9]+).*$/\1\t\2\t\3\t\4\t\5\t\6/p') || rows=''
+  [ -n "$rows" ] || return 1
+  out=$(jq -rn --argjson mons "$canon" --arg ids "$csv" --arg rows "$rows" '
+      ($ids | split(",") | map(select(length > 0))) as $sel
+    | ($rows | split("\n") | map(select(length > 0) | split("\t")
+        | { id: .[0], name: .[1],
+            x: (.[4] | tonumber), y: (.[5] | tonumber) })) as $sdl
+    | [ $sel[] as $s
+        | ([ $mons[] | select((.id | tostring) == $s) ][0]) as $m
+        | if $m == null then error("unknown selected monitor") else
+            ([ $sdl[] | select(.name == ($m.id | tostring)
+                               or (.name | startswith(($m.id | tostring) + " "))
+                               or (.name | endswith(" - " + ($m.id | tostring)))) ][0]
+             // [ $sdl[] | select(.x == $m.x and .y == $m.y) ][0]) as $hit
+            | if $hit == null then error("no sdl match")
+              else { x: $m.x, sdl: $hit.id } end
+          end ]
+    | sort_by(.x) | map(.sdl) | join(",")' 2>/dev/null) || return 1
+  [ -n "$out" ] || return 1
+  printf '%s' "$out"
+}

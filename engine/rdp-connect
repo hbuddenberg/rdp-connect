@@ -910,26 +910,30 @@ if [ -n "${QS_PROFILE:-}" ]; then
         done
         MONITOR_ORDER=$(IFS=,; printf '%s' "${_qs_tokens[*]}")
         set_profile_key "$ENV_FILE" "MONITOR_ORDER" "$MONITOR_ORDER"
-        # Mode follows the SELECTION COUNT (never native /multimon, which
-        # SDL auto-detects over ALL monitors — CLI --multi-mon only, S8):
-        # 1 selected -> single; 2+ -> span of EXACTLY that subset.
+        # Mode follows the SELECTION COUNT (S8: 1 -> single, 2+ -> multi).
+        # 2+ is native multi-monitor (one window PER selected monitor) limited
+        # to EXACTLY the selected subset: the SDL branch passes /monitors:<ids>
+        # (T10-G, sdl_monitor_ids_for). NOT span: a single 4480px window cannot
+        # be drawn across two outputs under niri (each window belongs to ONE
+        # output). Without the subset the SDL /multimon would auto-detect ALL
+        # monitors — the original bug.
         if [ "${#_qs_m_ids[@]}" -eq 1 ]; then
             MONITOR_ID="${_qs_tokens[0]}"
             set_profile_key "$ENV_FILE" "MONITOR_ID" "$MONITOR_ID"
             MONITOR_MODE="single"
             set_profile_key "$ENV_FILE" "MONITOR_MODE" "single"
         else
-            MONITOR_MODE="span"
-            set_profile_key "$ENV_FILE" "MONITOR_MODE" "span"
+            MONITOR_MODE="multi"
+            set_profile_key "$ENV_FILE" "MONITOR_MODE" "multi"
         fi
         unset _qs_m_ids _qs_canon _qs_tokens _qs_id _qs_tok
     elif [ "${QS_MULTIMON:-}" = "1" ]; then
         # No monitor list in the result but the UI asked for a multi-screen
-        # layout: span (never native /multimon). An ABSENT .multimon
-        # (QS_MULTIMON empty) matches neither branch and cannot force any
-        # mode (contract pinned in tests/qs-contract.bats).
-        MONITOR_MODE="span"
-        set_profile_key "$ENV_FILE" "MONITOR_MODE" "span"
+        # layout. An ABSENT .multimon (QS_MULTIMON empty) matches neither
+        # branch and cannot force any mode (contract pinned in
+        # tests/qs-contract.bats).
+        MONITOR_MODE="multi"
+        set_profile_key "$ENV_FILE" "MONITOR_MODE" "multi"
     elif [ "${QS_MULTIMON:-}" = "0" ]; then
         MONITOR_MODE="single"
         set_profile_key "$ENV_FILE" "MONITOR_MODE" "single"
@@ -1563,11 +1567,36 @@ case "${MONITOR_MODE_OVERRIDE:-${MONITOR_MODE:-single}}" in
     multi|*)
         _EFF_MODE=multi
         if [ "${_eff_client:-x11}" = "sdl" ]; then
-            # sdl-freerdp3 has its OWN monitor ID scheme (not hyprctl). Don't
-            # pass /monitors: — let SDL auto-detect all monitors. Just /multimon.
-            MON_FLAGS=("/multimon" "/f" "+dynamic-resolution")
-            _MULTI_IDS="$_MON_IDS"
-            log_event "INFO" "Modo multi-monitor (SDL): /multimon (auto-detect)."
+            # T10-G (L11): sdl-freerdp3 has its OWN 1-based monitor ids (listed
+            # by `sdl-freerdp3 /list:monitor`), and `/multimon` WITHOUT
+            # /monitors: auto-detects ALL monitors — so selecting 1-2 screens
+            # still opened windows on every screen (live: 'Update size to
+            # 6400x1440'). The SELECTED canonical monitors are mapped to SDL
+            # ids by sdl_monitor_ids_for (lib: by output name, else origin)
+            # and passed as /monitors:<ids>. If the selection cannot be
+            # resolved or mapped, it degrades to auto-detection with a WARN
+            # that names the cause (never an abort, never silent).
+            _sdl_order="${MONITOR_ORDER_OVERRIDE:-${MONITOR_ORDER:-}}"
+            _sdl_order_raw="$_sdl_order"
+            if [ -n "$_sdl_order" ] && ! _sdl_order=$(resolve_monitor_order "$(get_monitors_json)" "$_sdl_order"); then
+                log_event "WARN" "Modo multi-monitor (SDL): MONITOR_ORDER no se pudo resolver (id o descripción inválida/ambigua); token(s) sin resolver: ${_sdl_order_raw}; usando detección automática (TODAS las pantallas)."
+                _sdl_order=""
+            elif [ -z "$_sdl_order" ] && [ -n "${MONITORS_OVERRIDE:-${MONITORS:-}}" ]; then
+                _sdl_order=$(printf '%s\n' "$_MON_IDS" | tr ',' '\n' | head -n "${MONITORS_OVERRIDE:-${MONITORS:-}}" | paste -sd, -)
+            fi
+            if [ -n "$_sdl_order" ] && _sdl_ids=$(sdl_monitor_ids_for "$(get_monitors_json)" "$_sdl_order"); then
+                MON_FLAGS=("/multimon" "/monitors:$_sdl_ids" "/f" "+dynamic-resolution")
+                _MULTI_IDS="$_sdl_order"
+                log_event "INFO" "Modo multi-monitor (SDL): /monitors:$_sdl_ids (selección: $_sdl_order)."
+            else
+                if [ -n "$_sdl_order" ]; then
+                    log_event "WARN" "Modo multi-monitor (SDL): no se pudo mapear la selección [$_sdl_order] a ids del cliente SDL (sdl-freerdp3 /list:monitor); usando detección automática (TODAS las pantallas)."
+                fi
+                MON_FLAGS=("/multimon" "/f" "+dynamic-resolution")
+                _MULTI_IDS="$_MON_IDS"
+                log_event "INFO" "Modo multi-monitor (SDL): /multimon (auto-detect)."
+            fi
+            unset _sdl_order _sdl_order_raw _sdl_ids
         else
         # Build /monitors list. Precedence: --monitor-order flag > MONITOR_ORDER
         # config > first N of detected (--monitors / MONITORS) > all detected.

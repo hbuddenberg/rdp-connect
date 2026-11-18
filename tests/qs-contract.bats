@@ -383,18 +383,38 @@ _dispositivos_block() {
     local qs_block
     qs_block=$(awk '/^if \[ -n "\$\{QS_PROFILE:-\}" \]; then$/,/^fi$/' "$ENGINE")
     [ -n "$qs_block" ] || fail "QS result application block not found"
-    # T10: the QS path NEVER assigns native multi.
-    if grep -qF 'MONITOR_MODE="multi"' <<< "$qs_block"; then
-        fail "QS path still assigns MONITOR_MODE=multi (SDL /multimon = ALL monitors)"
+    # T10-G: 2+ selected screens map to native multi (one window PER selected
+    # monitor), limited to the subset by the SDL /monitors: branch. NEVER to
+    # span from the QS path: a single wide window cannot be drawn across two
+    # outputs under niri (each window belongs to ONE output).
+    if grep -qF 'MONITOR_MODE="span"' <<< "$qs_block"; then
+        fail "QS path assigns MONITOR_MODE=span (one wide window is clipped to ONE output under niri)"
     fi
-    # Selection count decides: 1 -> single, 2+ -> span; QS_MULTIMON is only a
-    # fallback when NO monitor list came back (1 -> span, 0 -> single). Both
+    grep -qF 'MONITOR_MODE="multi"' <<< "$qs_block" || fail "2+ selection must map to multi"
+    # Selection count decides: 1 -> single, 2+ -> multi; QS_MULTIMON is only a
+    # fallback when NO monitor list came back (1 -> multi, 0 -> single). Both
     # fallbacks are GUARDED elifs, so an absent/empty QS_MULTIMON matches
     # neither and cannot force any mode.
-    grep -qF 'MONITOR_MODE="span"' <<< "$qs_block" || fail "2+ selection must map to span"
     grep -qF 'MONITOR_MODE="single"' <<< "$qs_block" || fail "single branch missing"
     grep -qF 'elif [ "${QS_MULTIMON:-}" = "1" ]' <<< "$qs_block" || fail "guarded QS_MULTIMON=1 fallback missing"
     grep -qF 'elif [ "${QS_MULTIMON:-}" = "0" ]' <<< "$qs_block" || fail "guarded QS_MULTIMON=0 fallback missing"
+}
+
+@test "engine_sdl_multi_limits_windows_to_the_selected_monitors" {
+    # T10-G (L11): SDL /multimon WITHOUT /monitors: auto-detects ALL monitors
+    # (live: 'Update size to 6400x1440'). The SDL multi branch maps the
+    # selection to SDL's own ids and passes /monitors:<ids>; it degrades to
+    # auto-detect only with a WARN that names the cause.
+    [ -f "$ENGINE" ] || fail "engine/rdp-connect missing"
+    local sdl_block
+    sdl_block=$(awk '/T10-G \(L11\): sdl-freerdp3 has its OWN/,/unset _sdl_order _sdl_order_raw _sdl_ids/' "$ENGINE")
+    [ -n "$sdl_block" ] || fail "SDL multi branch (T10-G) not found"
+    grep -qF 'sdl_monitor_ids_for' <<< "$sdl_block" || fail "SDL branch does not map the selection to SDL ids"
+    grep -qF '"/monitors:$_sdl_ids"' <<< "$sdl_block" || fail "SDL branch does not pass /monitors:<ids>"
+    grep -qF 'token(s) sin resolver: ${_sdl_order_raw}' <<< "$sdl_block" || fail "unresolved-token WARN missing in the SDL branch"
+    grep -qF 'no se pudo mapear la selecci' <<< "$sdl_block" || fail "unmappable-selection WARN missing"
+    # the degraded path keeps the plain auto-detect flags
+    grep -qF 'MON_FLAGS=("/multimon" "/f" "+dynamic-resolution")' <<< "$sdl_block" || fail "auto-detect fallback lost"
 }
 
 @test "engine_qs_persists_stable_desc_tokens_not_port_names" {

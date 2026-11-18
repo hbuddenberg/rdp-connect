@@ -34,12 +34,17 @@
 #     ships COLLAPSED by default: RESOLUCIONES, DISPOSITIVOS Y
 #     REDIRECCIONES, MOTOR RDP (CLIENTE), ARGUMENTOS EXTRA (VOLÁTIL). The
 #     PROFILE LIST and the monitor map are NOT collapsible (L9).
-#   - Output resolution control (S9, preserved): the RESOLUCIONES
-#     collapsible offers each output's REAL backend modes (engine data
-#     contract `modes`), the current mode highlighted; picking spawns ONE
-#     backend-agnostic engine command — `rdp-connect --set-monitor-mode
-#     <output> <WxH[@Hz]>` — via a Quickshell Process; rc≠0 surfaces as a
-#     visible inline warning.
+#   - Output resolution control (S9 → L10): the RESOLUCIONES collapsible
+#     offers ONE session-wide picker of preset WINDOW sizes built from the
+#     union of all outputs' REAL backend modes (data contract `modes`,
+#     deduped WxH); picking spawns the engine action — `rdp-connect
+#     --set-rdp-size <WxH> [perfil]` — via a Quickshell Process (the
+#     selected profile names the running window in the normal flow, and
+#     is omitted when nothing is selected); rc≠0 surfaces as a visible
+#     inline warning. NO current marking (the RDP window size is not
+#     tracked). The physical monitor-mode power feature stays CLI-only
+#     (--set-monitor-mode): the QML no longer spawns it and the in-place
+#     highlight/marking helpers are gone.
 #   - Multi-Monitor switch REMOVED (S8, preserved): the literal switch
 #     (label "Multi-Monitor" + its Switch) is gone; `optMultimon` survives
 #     ONLY as an auto-derived property ((cnt > 1), inside the map's
@@ -280,23 +285,33 @@ _dispositivos_block() {
 
 @test "qs_collapsible_sections_resoluciones_and_dispositivos" {
     # T5c/L9-b: the two named sub-menu sections are collapsible instances —
-    # RESOLUCIONES (mode pickers + the setModeProc wiring) and DISPOSITIVOS
-    # Y REDIRECCIONES (device toggles) — collapsed by default.
+    # RESOLUCIONES (the session-wide size picker + the setModeProc wiring,
+    # L10) and DISPOSITIVOS Y REDIRECCIONES (device toggles) — collapsed by
+    # default.
     [ -f "$QML" ] || fail "ui/shell.qml missing"
     local block
     block="$(_resoluciones_block)"
     [ -n "$block" ] || fail "RESOLUCIONES section block not sliceable (BEGIN … END RESOLUCIONES SECTION)"
     grep -qF 'title: "RESOLUCIONES"' <<< "$block" || fail "RESOLUCIONES is not a collapsible section"
+    # L10: the section is labeled as the RDP-SESSION resolution (the picker
+    # sizes the RDP window, not the physical monitor mode).
+    grep -qF 'summary: "RESOLUCIÓN DE LA SESIÓN RDP"' <<< "$block" \
+        || fail "RESOLUCIONES summary does not label the RDP-session resolution"
     grep -qF 'visible: root.monitors.length > 0' <<< "$block" \
         || fail "RESOLUCIONES has no empty-monitor-set guard"
-    # The per-output mode pickers live INSIDE the RESOLUCIONES section.
-    grep -qF 'ComboBox' <<< "$block" || fail "mode picker (ComboBox) missing from RESOLUCIONES"
-    grep -qF 'root.outputModes[mo.id]' <<< "$block" \
-        || fail "mode picker does not read the per-output backend modes"
-    grep -qF 'root.currentModeIndexFor' <<< "$block" \
-        || fail "mode picker does not highlight the current mode"
-    grep -qF 'root.setMonitorMode' <<< "$block" \
-        || fail "picker selection does not invoke root.setMonitorMode"
+    # L10: ONE session-wide picker inside the RESOLUCIONES section — no
+    # per-output grouping — presets from the union of all outputs' modes.
+    grep -qF 'ComboBox' <<< "$block" || fail "size picker (ComboBox) missing from RESOLUCIONES"
+    grep -qF 'root.rdpSizePresets' <<< "$block" \
+        || fail "picker presets are not built from the union of all outputs' modes"
+    if grep -qF 'Repeater' <<< "$block"; then
+        fail "per-output grouping must be removed (L10: single session-wide picker)"
+    fi
+    grep -qF 'root.setRdpSize' <<< "$block" \
+        || fail "picker selection does not invoke root.setRdpSize"
+    if grep -qF 'currentModeIndexFor' <<< "$block"; then
+        fail "monitor-current highlighting logic must be removed from RESOLUCIONES (L10: no current marking)"
+    fi
     # DISPOSITIVOS Y REDIRECCIONES — the device toggles, bindings intact.
     block="$(_dispositivos_block)"
     [ -n "$block" ] || fail "DISPOSITIVOS section block not sliceable (BEGIN … END DISPOSITIVOS SECTION)"
@@ -307,27 +322,44 @@ _dispositivos_block() {
     grep -qF 'Switch' <<< "$block" || fail "device switches missing from DISPOSITIVOS"
 }
 
-@test "qs_mode_picker_invokes_engine_set_monitor_mode" {
-    # S9: picking a mode spawns the ONE backend-agnostic engine command via
-    # a Quickshell Process; rc≠0 → visible inline warning. (The picker UI
-    # itself is pinned inside RESOLUCIONES above; this test pins the spawn
-    # contract, which lives at root level.)
+@test "qs_mode_picker_spawns_engine_set_rdp_size" {
+    # L10: picking a preset sizes the RUNNING RDP session's window via the
+    # ONE engine action `rdp-connect --set-rdp-size <WxH> [perfil]`
+    # spawned through a Quickshell Process; rc≠0 → visible inline warning.
+    # (The picker UI itself is pinned inside RESOLUCIONES above; this test
+    # pins the spawn contract, which lives at root level.)
     [ -f "$QML" ] || fail "ui/shell.qml missing"
-    # Quickshell.Io Process spawn of the backend-agnostic engine command;
-    # the spawn argv uses the plain PATH/env-resolved "rdp-connect" name —
-    # the SAME engine-path resolution the selector's other Process spawns
-    # already use (documented in the QML next to the Process).
-    grep -qF '"--set-monitor-mode"' "$QML" \
-        || fail "no Process spawn of rdp-connect --set-monitor-mode"
+    # Quickshell.Io Process spawn of the engine action; the spawn argv uses
+    # the plain PATH/env-resolved "rdp-connect" name — the SAME engine-path
+    # resolution the selector's other Process spawns already use
+    # (documented in the QML next to the Process).
+    grep -qF '"--set-rdp-size"' "$QML" \
+        || fail "no Process spawn of rdp-connect --set-rdp-size"
     grep -qF 'id: setModeProc' "$QML" || fail "setModeProc Process missing"
+    # Profile arg: the currently selected profile names the running window
+    # in the normal flow; omitted when nothing is selected.
+    grep -qF 'property string targetProfile' "$QML" \
+        || fail "no perfil target state for the spawn argv"
+    grep -qF 'argv.push(targetProfile)' "$QML" \
+        || fail "spawn argv does not conditionally append the selected profile"
     # rc≠0 surfaces as a visible inline warning (MSG_MODE_SET_FAILED pair —
-    # presence in es/en pinned in tests/output-mode.bats).
+    # L10 wording pinned in i18n/es+en; the QML carries the same text).
     grep -qF 'root.modeSetWarning' "$QML" \
-        || fail "no visible inline warning state for a failed mode set"
-    grep -qF 'No se pudo cambiar la resolución' "$QML" \
-        || fail "warning text missing from the QML"
-    grep -qF 'root.markModeCurrent' "$QML" \
-        || fail "picked mode is not marked current in place on success"
+        || fail "no visible inline warning state for a failed resize"
+    grep -qF 'No se pudo cambiar el tamaño de la ventana RDP.' "$QML" \
+        || fail "L10 warning text missing from the QML"
+    # The physical monitor-mode action is CLI-only now: the QML never
+    # spawns it, and the in-place marking/highlighting helpers are gone
+    # (L10 — no current tracking for the RDP window size).
+    if grep -qF '"--set-monitor-mode"' "$QML"; then
+        fail "QML still spawns --set-monitor-mode (L10: CLI-only power feature)"
+    fi
+    if grep -qF 'markModeCurrent' "$QML"; then
+        fail "markModeCurrent still present (L10: no current marking)"
+    fi
+    if grep -qF 'currentModeIndexFor' "$QML"; then
+        fail "currentModeIndexFor still present (L10: no highlight logic)"
+    fi
 }
 
 @test "engine_qs_multimon_only_consumed_when_nonempty" {

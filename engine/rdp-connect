@@ -134,6 +134,7 @@ ${C_BOLD}Usage:${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--monitors${C_R} ${C_KEY}<n>${C_R} ${C_KEY}<profile>${C_R}     ${C_DIM}Multi/span/expand: use first <n> detected monitors${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--monitor-order${C_R} ${C_KEY}<ids>${C_R} ${C_KEY}<profile>${C_R}  ${C_DIM}Multi/span/expand: monitor IDs in order (or a description substring, e.g. "ASUS", to survive port/id renumbering across reboots)${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--set-monitor-mode${C_R} ${C_KEY}<pantalla>${C_R} ${C_KEY}<WxH[@Hz]>${C_R} ${C_DIM}Change a monitor's resolution live, no session needed (map panel action)${C_R}
+  ${C_CMD}rdp-connect${C_R} ${C_FLAG}--set-rdp-size${C_R} ${C_KEY}<WxH>${C_R} ${C_KEY}[perfil]${C_R}        ${C_DIM}Resize the RUNNING session's RDP window (remote follows via dynamic-resolution)${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--client${C_R} ${C_KEY}<x11|sdl|wayland|ironrdp>${C_R} ${C_KEY}<profile>${C_R}  ${C_DIM}Choose the RDP client binary (FreeRDP3 / IronRDP)${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--extra-args${C_R} ${C_KEY}<args>${C_R} ${C_KEY}<profile>${C_R}  ${C_DIM}Pass volatile extra arguments to RDP client (e.g. "/multimon:force")${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--version${C_R} | ${C_FLAG}-V${C_R}               ${C_DIM}Show version${C_R}
@@ -408,6 +409,85 @@ if [ "${1:-}" == "--set-monitor-mode" ]; then
     fi
     dispatch_set_output_mode "$SETMON_OUTPUT" "$SETMON_RESOLVED"
     echo "rdp-connect --set-monitor-mode: '$SETMON_OUTPUT' -> $SETMON_RESOLVED."
+    exit 0
+fi
+
+# --- MODO REDIMENSIONAR SESIÓN RDP: rdp-connect --set-rdp-size <WxH> [perfil] ---
+# monitor-layout-menu L10: the Quickshell RESOLUCIONES picker sizes the
+# RUNNING RDP session's WINDOW — with +dynamic-resolution (always active on
+# single-mode sessions) the remote desktop follows the window live — NOT
+# the physical monitor mode. That monitor power feature stays CLI-only
+# (--set-monitor-mode above). Early-exit style (same family as --expand /
+# --set-monitor-mode): it NEVER touches the launch pipeline (and never the
+# password path).
+#
+# Geometry is a plain WxH (integer allowlist, compute_expand_canvas
+# spirit) — NO @Hz: the RDP window size has no refresh rate.
+#
+# Window resolution (compositor_find_window matches app_id EQUALITY):
+#   - with <perfil>: class "rdp-<perfil>".
+#   - without: exactly-one scan over the CANONICAL profile names (the
+#     running window's class is rdp-<profile> and the profile name is not
+#     known at flag time) — zero matches → error; several → error that
+#     points at the <perfil> arg.
+# Under COMPOSITOR=none there is no backend to place with: stderr + exit 1.
+# Apply rides the lib wrappers — dispatch_float → dispatch_resize, NO move
+# (the resize happens in place); the wrappers' documented-cosmetic `|| true`
+# still guards every dispatch.
+if [ "${1:-}" == "--set-rdp-size" ]; then
+    SETSIZE_GEOM="${2:-}"
+    SETSIZE_PROFILE="${3:-}"
+    if ! [[ "$SETSIZE_GEOM" =~ ^[0-9]+x[0-9]+$ ]]; then
+        echo "Uso: rdp-connect --set-rdp-size <WxH> [perfil]" >&2
+        exit 1
+    fi
+    if [ "${COMPOSITOR:-}" = "none" ]; then
+        echo "rdp-connect --set-rdp-size: sin compositor (modo degradado) — no hay backend que redimensione la ventana." >&2
+        exit 1
+    fi
+    RDP_SIZE_CLASS=""
+    if [ -n "$SETSIZE_PROFILE" ]; then
+        RDP_SIZE_CLASS="rdp-${SETSIZE_PROFILE}"
+        if ! compositor_find_window "$RDP_SIZE_CLASS"; then
+            echo "rdp-connect --set-rdp-size: no hay sesión activa para '$SETSIZE_PROFILE' (class=$RDP_SIZE_CLASS)." >&2
+            exit 1
+        fi
+    else
+        # No <perfil>: exactly-one scan over the canonical profile names.
+        # NO raw compositor IPC (test-harness invariant
+        # no_raw_compositor_ipc_in_engine): compositor_find_window performs
+        # the per-candidate equality lookup and caches the niri token.
+        _size_matches=0
+        for _size_pf in "$PROFILES_DIR"/*.env; do
+            [ -f "$_size_pf" ] || continue
+            if compositor_find_window "rdp-$(basename "$_size_pf" .env)"; then
+                if [ "$_size_matches" -eq 0 ]; then
+                    RDP_SIZE_CLASS="rdp-$(basename "$_size_pf" .env)"
+                fi
+                _size_matches=$((_size_matches + 1))
+            fi
+        done
+        if [ "$_size_matches" -eq 0 ]; then
+            echo "rdp-connect --set-rdp-size: no hay sesión RDP activa (ninguna ventana rdp-*)." >&2
+            exit 1
+        fi
+        if [ "$_size_matches" -gt 1 ]; then
+            echo "rdp-connect --set-rdp-size: varias sesiones RDP activas — indique el perfil: rdp-connect --set-rdp-size <WxH> <perfil>." >&2
+            exit 1
+        fi
+    fi
+    # The dispatch wrappers key off WM_CLASS (and _WIN_TOKEN under niri,
+    # already cached by the compositor_find_window poll above).
+    WM_CLASS="$RDP_SIZE_CLASS"
+    RDP_SIZE_W="${SETSIZE_GEOM%x*}"
+    RDP_SIZE_H="${SETSIZE_GEOM#*x}"
+    # Float first so the exact resize applies to a floating window; NO
+    # move dispatch — the resize happens in place (L10). Dispatch failures
+    # are the documented-cosmetic class (the wrappers carry `|| true`).
+    dispatch_float
+    dispatch_resize "$RDP_SIZE_W" "$RDP_SIZE_H"
+    echo "rdp-connect --set-rdp-size: '$RDP_SIZE_CLASS' -> ${RDP_SIZE_W}x${RDP_SIZE_H}."
+    unset SETSIZE_GEOM SETSIZE_PROFILE RDP_SIZE_CLASS RDP_SIZE_W RDP_SIZE_H
     exit 0
 fi
 

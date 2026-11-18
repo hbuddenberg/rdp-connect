@@ -1,6 +1,8 @@
 #!/usr/bin/env bats
 # tests/output-mode.bats — monitor-layout-menu PR3-QS (T5b / S9): Output
-# resolution control.
+# resolution control; L10 correction: the picker sizes the RDP WINDOW (new
+# engine flag --set-rdp-size), the monitor modes stay as the picker's
+# PRESET data and --set-monitor-mode remains a CLI power feature.
 #
 # Spec: openspec/changes/monitor-layout-menu/specs/screen-layout-menu/spec.md
 #   Requirement: "Output resolution control (S9)"
@@ -173,6 +175,39 @@ FAKE_EOF
     # mode 0 with current_mode 2).
     run jq -r '.["DP-8"].current' <<< "$modes_json"
     [ "$output" = "2560x1440@119.999" ]
+}
+
+@test "modes_niri_dedupes_collapsed_tokens_preserving_first_occurrence" {
+    # L10 live finding: a real niri payload can carry mode objects that
+    # compose to the SAME token (the live picker showed 3× "1920x1080@60")
+    # — after the mHz rounding the entries collapse. The composed mode list
+    # must be DEDUPED preserving FIRST-OCCURRENCE order; the current-mode
+    # marker still resolves from the RAW index (its token string survives
+    # the dedupe because the first occurrence of every distinct token is
+    # kept).
+    COMPOSITOR=niri
+    _PROBE_JSON_NIRI='{ "DP-1": {
+      "name": "DP-1", "make": "Dell Inc.", "model": "DELL U2417H", "serial": "X",
+      "current_mode": 2,
+      "modes": [
+        { "width": 1920, "height": 1080, "refresh_rate": 60000, "is_preferred": true },
+        { "width": 1280, "height": 720, "refresh_rate": 60000, "is_preferred": false },
+        { "width": 1920, "height": 1080, "refresh_rate": 60000, "is_preferred": false },
+        { "width": 1920, "height": 1080, "refresh_rate": 60000, "is_preferred": false }
+      ],
+      "logical": { "x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 1.0, "transform": "Normal" }
+    } }'
+    run get_output_modes_json
+    assert_success
+    local modes_json="$output"   # each run below would clobber $output
+    # Deduped, first-occurrence order (the 3× "1920x1080@60" collapse to one).
+    run jq -rc '.["DP-1"].modes' <<< "$modes_json"
+    [ "$output" = '["1920x1080@60","1280x720@60"]' ]
+    # current_mode 2 indexes the RAW array (a deduped-away duplicate); the
+    # marker still resolves to its token string, which survives at the
+    # first occurrence.
+    run jq -r '.["DP-1"].current' <<< "$modes_json"
+    [ "$output" = "1920x1080@60" ]
 }
 
 @test "modes_niri_legacy_hz_f64_shape_still_composes" {
@@ -528,4 +563,90 @@ _setmon_block() {
         || fail "--set-monitor-mode absent from the engine"
     grep -qF '${C_FLAG}--set-monitor-mode${C_R}' "$ENGINE" \
         || fail "--set-monitor-mode not documented in the --help heredoc"
+}
+
+# ---------------------------------------------------------------------------
+# L10 — engine --set-rdp-size flag surface (structural anchors ONLY, same
+# style as the --set-monitor-mode anchors above; the window resolution
+# logic itself rides the lib wrappers, unchanged here)
+# ---------------------------------------------------------------------------
+
+# Slice the --set-rdp-size early-exit block: from the `if` line to the
+# first standalone `fi`. The start pattern (== "--set-rdp-size") matches
+# ONLY the block guard, never the --help line.
+_setsize_block() {
+    awk 'index($0, "== \"--set-rdp-size\"") { inblk = 1 }
+         inblk { print; if ($0 == "fi") exit }' "$ENGINE"
+}
+
+@test "engine_set_rdp_size_block_validates_then_resizes_window" {
+    [ -f "$ENGINE" ] || fail "engine/rdp-connect missing"
+    local block
+    block="$(_setsize_block)"
+    [ -n "$block" ] || fail "--set-rdp-size early-exit block not found"
+    # Usage error (missing/bad WxH) → stderr + exit 1 (--expand error style).
+    grep -qF -- 'Uso: rdp-connect --set-rdp-size <WxH> [perfil]' <<< "$block" \
+        || fail "usage error line missing"
+    # WxH integer allowlist (compute_expand_canvas spirit); plain WxH ONLY —
+    # no @Hz (the RDP window size has no refresh rate).
+    grep -qE '\^\[0-9\]\+x\[0-9\]\+\$' <<< "$block" \
+        || fail "WxH integer-allowlist regex missing"
+    grep -qF 'exit 1' <<< "$block" || fail "validation exit 1 missing"
+    # Degraded backend: no compositor → distinct stderr error + exit 1
+    # (no backend to place with).
+    grep -qF '"${COMPOSITOR:-}" = "none"' <<< "$block" \
+        || fail "COMPOSITOR=none guard missing"
+    grep -qF 'sin compositor' <<< "$block" || fail "none-backend error missing"
+    # Window resolution via the lib wrapper ONLY (compositor_find_window
+    # matches app_id EQUALITY): the <perfil> path composes rdp-<perfil>;
+    # the no-perfil path runs the exactly-one scan over the CANONICAL
+    # profile names (window class = rdp-<profile>; zero matches → error,
+    # several → error pointing at the <perfil> arg).
+    grep -qF 'compositor_find_window' <<< "$block" \
+        || fail "block does not resolve the window via compositor_find_window"
+    grep -qF 'rdp-${SETSIZE_PROFILE}' <<< "$block" \
+        || fail "perfil path does not compose the rdp-<perfil> class"
+    grep -qF '$PROFILES_DIR' <<< "$block" \
+        || fail "no-perfil path does not scan the canonical profile names"
+    grep -qF 'ninguna ventana rdp-' <<< "$block" \
+        || fail "no-active-session error missing"
+    grep -qF 'varias sesiones RDP activas' <<< "$block" \
+        || fail "ambiguous-session error missing"
+    grep -qF 'no hay sesión activa para' <<< "$block" \
+        || fail "perfil-not-found error missing"
+    # Apply: WM_CLASS for the wrappers, float → resize with the parsed WxH
+    # (NO move — resize happens in place), confirm + exit 0 WITHOUT touching
+    # the launch pipeline.
+    grep -qF 'WM_CLASS="$RDP_SIZE_CLASS"' <<< "$block" \
+        || fail "WM_CLASS not set for the dispatch wrappers"
+    grep -qF 'dispatch_float' <<< "$block" || fail "block does not dispatch_float"
+    grep -qF 'dispatch_resize "$RDP_SIZE_W" "$RDP_SIZE_H"' <<< "$block" \
+        || fail "block does not dispatch_resize with the parsed WxH"
+    grep -qF 'exit 0' <<< "$block" || fail "block does not exit 0 after dispatch"
+    if grep -qF 'dispatch_move' <<< "$block"; then
+        fail "block must NOT move the window (L10: resize in place, position kept)"
+    fi
+    # Password-path isolation + zero raw compositor IPC (block-local
+    # tripwires; the engine-wide invariant lives in niri-api.bats).
+    if grep -qF 'xfreerdp3' <<< "$block"; then fail "xfreerdp3 referenced in the set-rdp-size block"; fi
+    if grep -qF 'hyprctl' <<< "$block"; then fail "raw hyprctl in the set-rdp-size block"; fi
+    if grep -qF 'niri msg' <<< "$block"; then fail "raw niri msg in the set-rdp-size block"; fi
+    if grep -qF 'kscreen-doctor' <<< "$block"; then fail "raw kscreen-doctor in the set-rdp-size block"; fi
+}
+
+@test "engine_help_documents_set_rdp_size_next_to_set_monitor_mode" {
+    [ -f "$ENGINE" ] || fail "engine/rdp-connect missing"
+    grep -qF -- '--set-rdp-size' "$ENGINE" \
+        || fail "--set-rdp-size absent from the engine"
+    grep -qF '${C_FLAG}--set-rdp-size${C_R}' "$ENGINE" \
+        || fail "--set-rdp-size not documented in the --help heredoc"
+    # Adjacency: the new flag's help line follows --set-monitor-mode's
+    # (documented "next to" the sibling power feature, L10).
+    local line_mon line_size
+    line_mon=$(grep -nF '${C_FLAG}--set-monitor-mode${C_R}' "$ENGINE" | head -n1 | cut -d: -f1)
+    line_size=$(grep -nF '${C_FLAG}--set-rdp-size${C_R}' "$ENGINE" | head -n1 | cut -d: -f1)
+    [ -n "$line_mon" ] && [ -n "$line_size" ] \
+        || fail "help heredoc lines not found"
+    [ "$line_size" -eq "$((line_mon + 1))" ] \
+        || fail "--set-rdp-size help line is not adjacent to --set-monitor-mode (mon=$line_mon size=$line_size)"
 }

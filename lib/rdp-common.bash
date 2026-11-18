@@ -1468,7 +1468,10 @@ _modes_hypr() {
 #     is_current flag (the ≤25.x per-mode flag is gone from the IPC).
 #     The current mode token is modes[current_mode]; a null/absent or
 #     out-of-range index degrades to null (modes still offered, no
-#     highlight) — guarded because 0 is a valid index.
+#     highlight) — guarded because 0 is a valid index. The marker reads
+#     the RAW composed array, so it stays correct across the L10 dedupe
+#     below (the marker's token string always survives: the dedupe keeps
+#     the first occurrence of every distinct token).
 #   - refresh_rate units: 26.04 reports an INTEGER in mHz (60000 = 60 Hz);
 #     ≤25.x reported Hz f64 (60.0). Both compose identically: values
 #     ≥1000 are already mHz → divided by 1000; smaller values are Hz f64
@@ -1477,6 +1480,11 @@ _modes_hypr() {
 #     with Hz at mHz precision: niri parses the token, so the formatting
 #     only needs to survive a float round-trip — mHz rounding removes the
 #     59.940000534-style noise.
+#   - DEDUPE (L10): the live list can carry mode objects that compose to
+#     the SAME token after rounding (the picker showed 3× "1920x1080@60").
+#     The composed modes list is DEDUPED preserving FIRST-OCCURRENCE order
+#     (jq `unique` sorts — wrong here; the picker's order must follow the
+#     backend's own mode order).
 # Outputs without logical geometry (mirrored detection, same predicate as
 # _monitors_niri) or with zero modes are excluded (nothing to offer the
 # picker).
@@ -1496,12 +1504,14 @@ _modes_niri() {
                  + ( .refresh_rate as $r
                      | (((if $r >= 1000 then $r else $r * 1000 end)
                           | round) / 1000) | tostring )) ) ] ) as $toks
+      | ( $toks
+          | reduce .[] as $t ([]; if (index($t) == null) then . + [$t] else . end) ) as $uniq
       | { name: .key,
           current: ( (.value.current_mode // null) as $cm
                      | if ($cm | type) == "number" and $cm >= 0
                           and $cm < ($toks | length)
                        then $toks[$cm] else null end ),
-          modes: $toks } ]
+          modes: $uniq } ]
     | map({ (.name): { current: .current, modes: .modes } })
     | add // {}
   ' 2>/dev/null || printf '{}'

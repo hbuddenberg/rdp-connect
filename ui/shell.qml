@@ -44,8 +44,10 @@ PanelWindow {
     //   { "<output-id>": { "current": "<WxH@Hz>"|null,
     //                      "modes":    ["<WxH@Hz>", ...] } }
     // (engine lib get_output_modes_json; the modes are the backend's OWN
-    // reported modes, never invented; `current` is marked so the picker
-    // can highlight it in place).
+    // reported modes, never invented). L10: `modes` feeds the RESOLUCIONES
+    // picker's window-size PRESETS (union of all outputs, deduped WxH);
+    // `current` marks the monitor's real mode for the map labels only —
+    // the picker sizes the RDP window, which is NOT tracked.
     property int selectedProfileIndex: 0
 
     // Connection settings state
@@ -61,9 +63,11 @@ PanelWindow {
     property bool optFullscreen: true
     property string optExtraArgs: ""
 
-    // S9 output-mode state: per-output backend modes + the visible inline
-    // warning for a failed resolution change (rc≠0). (L9-a removed the L7
-    // overlay and its expand state — the map is inline and always visible.)
+    // S9 output-mode state: per-output backend modes (the picker preset
+    // data + the map resolution labels) + the visible inline warning for
+    // a failed RDP window resize (rc≠0, L10). (L9-a removed the L7
+    // overlay and its expand state — the map is inline and always
+    // visible.)
     property var outputModes: ({})
     property string modeSetWarning: ""
 
@@ -152,39 +156,43 @@ PanelWindow {
         root.optMultimon = (cnt > 1);
     }
 
-    // S9: index of the current mode within an output's modes list (picker
-    // highlight). Callers pass the already-looked-up entry as `entry` so
-    // the calling binding stays reactive to root.outputModes reassignment
-    // (function calls in bindings do not track dependencies by themselves).
-    function currentModeIndexFor(outputId, modesList, entry) {
-        var e = entry || (outputId && root.outputModes[outputId]) || null;
-        if (!e || !e.current || !modesList) return -1;
-        for (var i = 0; i < modesList.length; i++) {
-            if (modesList[i] === e.current) return i;
+    // L10: the RESOLUCIONES picker's window-size presets = the UNION of
+    // every output's real backend modes (data contract `modes`), each
+    // stripped to WxH (the RDP window size has no refresh rate) and
+    // deduped preserving first occurrence. The caller passes
+    // root.outputModes inline so the binding stays reactive (function
+    // calls in bindings do not track dependencies by themselves).
+    function rdpSizePresets(modesObj) {
+        var out = [];
+        var seen = {};
+        if (!modesObj) return out;
+        for (var k in modesObj) {
+            var list = (modesObj[k] && modesObj[k].modes) ? modesObj[k].modes : [];
+            for (var i = 0; i < list.length; i++) {
+                var wxh = String(list[i]).split("@")[0];
+                if (wxh && !seen[wxh]) {
+                    seen[wxh] = true;
+                    out.push(wxh);
+                }
+            }
         }
-        return -1;
+        return out;
     }
 
-    // S9: apply a mode change through the ONE backend-agnostic engine
-    // action (rdp-connect --set-monitor-mode — see setModeProc for the
-    // engine-path resolution).
-    function setMonitorMode(outputId, mode) {
-        if (!outputId || !mode) return;
+    // L10: size the RUNNING RDP session's window through the ONE engine
+    // action (rdp-connect --set-rdp-size <WxH> [perfil] — see setModeProc
+    // for the engine-path resolution). The currently selected profile
+    // names the running session window in the normal flow; omitted when
+    // nothing is selected (the engine then resolves the unique rdp-*
+    // window itself). NO current marking — the window size is whatever
+    // it is (L10 removed the S9 in-place highlight).
+    function setRdpSize(wxh) {
+        if (!wxh) return;
         root.modeSetWarning = "";
-        setModeProc.targetOutput = outputId;
-        setModeProc.targetMode = mode;
+        setModeProc.targetSize = wxh;
+        var p = profiles[selectedProfileIndex];
+        setModeProc.targetProfile = (p && p.name) ? String(p.name) : "";
         setModeProc.running = true;
-    }
-
-    // S9: mark the picked mode current IN PLACE on success (reactive
-    // reassignment of the outputModes object — the picker highlight and
-    // the map resolution labels follow).
-    function markModeCurrent(outputId, mode) {
-        var e = root.outputModes[outputId];
-        if (!e) return;
-        var updated = Object.assign({}, root.outputModes);
-        updated[outputId] = { current: mode, modes: e.modes };
-        root.outputModes = updated;
     }
 
     function doConnect() {
@@ -382,7 +390,7 @@ PanelWindow {
 
     Process {
         id: setModeProc
-        // S9 resolution change (see root.setMonitorMode). Spawn argv uses
+        // L10 session-window resize (see root.setRdpSize). Spawn argv uses
         // the plain "rdp-connect" name — the SAME engine-path resolution
         // every Process in this selector already uses (deleteProfileProc /
         // saveProfileProc): the name is PATH/env-resolved, because
@@ -390,14 +398,16 @@ PanelWindow {
         // with, and the engine is only reachable with ~/.local/bin on
         // PATH (the install requirement that also gates launching this
         // selector).
-        property string targetOutput: ""
-        property string targetMode: ""
-        command: ["rdp-connect", "--set-monitor-mode", targetOutput, targetMode]
+        property string targetSize: ""
+        property string targetProfile: ""
+        command: {
+            var argv = ["rdp-connect", "--set-rdp-size", targetSize];
+            if (targetProfile !== "") argv.push(targetProfile);
+            return argv;
+        }
         onExited: {
             if (exitCode !== 0) {
-                root.modeSetWarning = "No se pudo cambiar la resolución de '" + targetOutput + "' — el modo anterior se mantiene.";
-            } else {
-                root.markModeCurrent(targetOutput, targetMode);
+                root.modeSetWarning = "No se pudo cambiar el tamaño de la ventana RDP.";
             }
         }
     }
@@ -960,54 +970,37 @@ PanelWindow {
                     // END MONITOR MAP SECTION (L9-a)
 
                     // BEGIN RESOLUCIONES SECTION (collapsible — collapsed by default)
-                    // L9-b (T5c): per-output resolution pickers over the REAL
-                    // backend modes (data contract `modes`), current
-                    // highlighted; picking spawns the ONE backend-agnostic
-                    // engine command via setModeProc (rc≠0 → inline warning
-                    // below). Collapsed by default; hidden entirely without
-                    // monitors (degraded COMPOSITOR=none).
+                    // L10: ONE session-wide picker sizes the RUNNING RDP
+                    // WINDOW (with +dynamic-resolution the remote desktop
+                    // follows the window live) — NOT the physical monitor
+                    // mode. Presets = the union of all outputs' REAL
+                    // backend modes (data contract `modes`), deduped WxH;
+                    // NO current marking (the window size is whatever it
+                    // is). Picking spawns the engine action via setModeProc
+                    // (rc≠0 → inline warning below). Collapsed by default;
+                    // hidden entirely without monitors (degraded
+                    // COMPOSITOR=none).
                     CollapsibleSection {
                         visible: root.monitors.length > 0
                         title: "RESOLUCIONES"
+                        summary: "RESOLUCIÓN DE LA SESIÓN RDP"
 
-                        Repeater {
-                            model: root.monitors
-                            delegate: RowLayout {
-                                Layout.fillWidth: true
-                                spacing: 8
-                                property var mo: modelData || null
-
-                                Text {
-                                    Layout.preferredWidth: 150
-                                    text: mo ? (mo.desc || mo.id || "") : ""
-                                    font.pixelSize: 10
-                                    color: root.colMuted
-                                    elide: Text.ElideMiddle
-                                }
-
-                                ComboBox {
-                                    id: modeCombo
-                                    Layout.fillWidth: true
-                                    model: (mo && root.outputModes[mo.id] && root.outputModes[mo.id].modes)
-                                           ? root.outputModes[mo.id].modes : []
-                                    enabled: modeCombo.model && modeCombo.model.length > 0
-                                    currentIndex: {
-                                        if (!mo || !mo.id) return -1;
-                                        var e = root.outputModes[mo.id];
-                                        return root.currentModeIndexFor(mo.id, modeCombo.model, e);
-                                    }
-                                    font.pixelSize: 10
-                                    onActivated: {
-                                        if (mo && mo.id && modeCombo.model && currentIndex >= 0) {
-                                            root.setMonitorMode(mo.id, modeCombo.model[currentIndex] || currentText);
-                                        }
-                                    }
+                        ComboBox {
+                            id: sizeCombo
+                            Layout.fillWidth: true
+                            model: root.rdpSizePresets(root.outputModes)
+                            enabled: sizeCombo.model && sizeCombo.model.length > 0
+                            font.pixelSize: 10
+                            onActivated: {
+                                if (sizeCombo.model && currentIndex >= 0) {
+                                    root.setRdpSize(sizeCombo.model[currentIndex] || currentText);
                                 }
                             }
                         }
 
-                        // S9: visible inline warning when the engine action
-                        // fails (rc≠0) — MSG_MODE_SET_FAILED pair, i18n es/en.
+                        // L10: visible inline warning when the engine
+                        // action fails (rc≠0) — MSG_MODE_SET_FAILED pair,
+                        // i18n es/en.
                         Text {
                             Layout.fillWidth: true
                             visible: root.modeSetWarning !== ""

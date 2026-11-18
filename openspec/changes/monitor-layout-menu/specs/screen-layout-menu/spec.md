@@ -78,40 +78,43 @@ position + coordinates; selecting an annotated map line MUST be a no-op (R4).
 - THEN each line carries its relative position + coordinates, and selecting an annotated map line performs no action
 - AND (@test `precheck-menu.bats::map_line_selection_is_noop`)
 
-### Requirement: Output resolution control (S9)
+### Requirement: Session resolution control (S9, L10)
 
-The expanded map panel MUST offer per-output manual resolution change using
-the REAL modes of each backend: niri (`niri msg output <name> mode
-<WxH>[@<Hz>]`), KDE (`kscreen-doctor output.<name>.mode.<idx>`), Hyprland
-(`hyprctl keyword monitor <name>,<WxH>@<Hz>,<pos>,<scale>`). The available
-modes MUST come from the backend's own output data (never invented); the
-applied change MUST be live (the compositor validates and rejects invalid
-modes) and MUST NOT persist anything destructive — the user can re-change the
-mode from the same panel. Engine surface: a dedicated non-interactive action
-(e.g. `rdp-connect --set-monitor-mode <output> <WxH>[@<Hz>]`) implemented in
-the lib backend layer, so the QML invokes ONE command regardless of backend
-(Quickshell Process spawn); it MUST NOT touch the password path.
+The RESOLUCIONES section of the expanded panel MUST offer preset
+resolutions that size the RUNNING RDP session's WINDOW — not the physical
+monitor mode (L10 correction: with `+dynamic-resolution` the remote desktop
+follows the window live). Presets MUST come from the backend's own modes data
+(deduped); applying one invokes a dedicated non-interactive action —
+`rdp-connect --set-rdp-size <WxH> [perfil]` — which resolves the running
+rdp-* session window (optional perfil arg; canonical profile scan with
+zero/ambiguous errors), floats it and applies an EXACT resize (NO move);
+invalid sizes and ambiguous/absent sessions MUST fail with distinct stderr
+errors and exit 1. `--set-monitor-mode` (physical monitor modes) remains
+available as a CLI power feature, NOT used by the picker UI. The action
+MUST NOT touch the password path.
 
-#### Scenario: Available modes come from backend data
+#### Scenario: Presets come from backend data (deduped)
 
-- GIVEN an output whose backend reports N available modes
-- WHEN the expanded panel lists resolutions for that output
-- THEN exactly those backend-reported modes are offered (current mode marked), no invented entries
-- AND (JSON contract on the data file + structural checks)
+- GIVEN outputs whose backend modes collapse to duplicate tokens after Hz
+  rounding (e.g. 3× 1920x1080@60)
+- WHEN the picker presets are built
+- THEN tokens are deduped preserving first-occurrence order; no invented entries
+- AND (@test `tests/output-mode.bats` dedupe pin)
 
-#### Scenario: Apply invokes the backend action live
+#### Scenario: Apply resizes the RDP window live
 
-- GIVEN the user picks a mode for output DP-5
+- GIVEN a running session and a picked preset
 - WHEN the action runs
-- THEN the per-backend set-mode command is invoked with that output and mode (argv-capture under a mocked backend), rc 0
-- AND (@test `tests/qs-contract.bats` or focused suite; live verify on niri)
+- THEN the window floats and is exactly resized to the preset (live-verified:
+  1600x900 and 2560x1440 on the user's session, 2026-11-18), position preserved
+- AND (argv-capture pins + live E2E on the user's session)
 
-#### Scenario: Invalid mode degrades without crash
+#### Scenario: Errors degrade without crash
 
-- GIVEN a mode the compositor rejects (rc≠0)
-- WHEN the apply action returns
-- THEN the UI shows a visible warning and the previous mode stays; no crash, no partial state
-- AND (structural + contract checks; i18n warning key present in es/en)
+- GIVEN a bad WxH / no running session / ambiguous sessions / COMPOSITOR=none
+- WHEN the action runs
+- THEN each case fails with its distinct stderr message and exit 1; the UI shows the inline i18n warning and the window keeps its previous size
+- AND (live-verified error paths + structural pins)
 
 ### Requirement: Placement guarantee (S4)
 

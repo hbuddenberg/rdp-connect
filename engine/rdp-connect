@@ -1374,6 +1374,27 @@ MON_FLAGS=()
 # mode case below resolves them; only read under the COMPOSITOR=niri guard.
 _SINGLE_OUTPUT_ID=""
 _SPAN_ANCHOR_ID=""
+# T11-A2b (S10): fixed remote resolution + how the window fits its monitor.
+# Under niri one window cannot cross monitors (visually verified), so a fixed
+# resolution — or the combined "one full monitor" canvas — is ONE window on ONE
+# monitor, scaled (/size:WxH + /smart-sizing instead of +dynamic-resolution).
+# RDP_SIZE empty (default) keeps today's dynamic-resolution behavior; an
+# invalid RDP_SIZE / RDP_FIT WARNs and degrades — never an abort.
+# shellcheck disable=SC2034  # _RDP_* consumed by the mode case + dispatcher below
+_RDP_FIXED="" _RDP_SIZE_W="" _RDP_SIZE_H="" _RDP_CANVAS_W="" _RDP_CANVAS_H="" _RDP_FIT_EFF="bands"
+if [ -n "${RDP_SIZE:-}" ]; then
+    if _rdp_wh=$(parse_rdp_size "$RDP_SIZE"); then
+        read -r _RDP_SIZE_W _RDP_SIZE_H <<< "$_rdp_wh"
+    else
+        log_event "WARN" "RDP_SIZE='${RDP_SIZE}' inválido (se espera <ancho>x<alto>, 1-32766); se ignora y la sesión queda en resolución dinámica."
+    fi
+    unset _rdp_wh
+fi
+case "${RDP_FIT:-}" in
+    ""|bands) _RDP_FIT_EFF=bands ;;
+    stretch)  _RDP_FIT_EFF=stretch ;;
+    *)        log_event "WARN" "RDP_FIT='${RDP_FIT}' inválido (bands|stretch); usando bands." ;;
+esac
 # _EFF_WS: the workspace the background dispatcher actually moves the window
 # to. Defaults to the profile's static PREFERRED_WS; single mode overrides it
 # below when MONITOR_ID targets a monitor other than wherever PREFERRED_WS
@@ -1406,6 +1427,18 @@ case "${MONITOR_MODE_OVERRIDE:-${MONITOR_MODE:-single}}" in
         fs_flag=()
         [ "${COMPOSITOR:-none}" = "none" ] && [ "${FULLSCREEN:-1}" = "1" ] && fs_flag=("/f")
         MON_FLAGS=("${fs_flag[@]}" "+dynamic-resolution")
+        # T11-A2b (S10): under niri a valid RDP_SIZE fixes the remote
+        # resolution and the client scales it to the window: /size:WxH
+        # (the smart-sizing flag is forced below so the existing
+        # /smart-sizing vs +dynamic-resolution exclusion stays the ONLY place
+        # that decides the flag set). hypr/none keep the line above untouched.
+        if [ "${COMPOSITOR:-}" = "niri" ] && [ -n "${_RDP_SIZE_W:-}" ]; then
+            MON_FLAGS=("/size:${_RDP_SIZE_W}x${_RDP_SIZE_H}")
+            _RDP_FIXED=1
+            _RDP_CANVAS_W="$_RDP_SIZE_W"
+            _RDP_CANVAS_H="$_RDP_SIZE_H"
+            log_event "INFO" "Resolución fija ${_RDP_SIZE_W}x${_RDP_SIZE_H} (RDP_SIZE, ajuste: ${_RDP_FIT_EFF}); /smart-sizing escala el escritorio a la ventana."
+        fi
         # MONITOR_ID (revived — the pre-connect checkbox menu is the only
         # writer of this key now): when set, position the window on that
         # monitor's logical origin before fullscreening it. Same
@@ -1543,6 +1576,13 @@ case "${MONITOR_MODE_OVERRIDE:-${MONITOR_MODE:-single}}" in
         # same anchor semantics as compute_expand_canvas's EXPAND_ANCHOR_ID),
         # derived from the SELECTED subset json only (never all detected).
         _SPAN_ANCHOR_ID=$(printf '%s' "${_span_json:-[]}" | jq -r 'sort_by(.x, .y) | .[0].id // empty' 2>/dev/null || true)
+        # T11-A2c (S10): under niri ONE window cannot cross monitors (visually
+        # verified), so the combined canvas is shown as ONE window on ONE host
+        # monitor, scaled: the SELECTED monitor with the LARGEST AREA (w*h;
+        # tie -> leftmost x). Derived from the SELECTED subset only. hypr keeps
+        # its real multi-monitor span (this id is read only under niri).
+        # shellcheck disable=SC2034  # consumed by the niri dispatcher below
+        _SPAN_HOST_ID=$(printf '%s' "${_span_json:-[]}" | jq -r 'sort_by([-(.w * .h), .x]) | .[0].id // empty' 2>/dev/null || true)
         if [ -n "${_SPAN_W:-}" ] && [ -n "${_SPAN_H:-}" ]; then
             # /size: sets the INITIAL canvas only. +dynamic-resolution (same
             # flag single mode always uses) is what makes xfreerdp3 send a
@@ -1551,6 +1591,17 @@ case "${MONITOR_MODE_OVERRIDE:-${MONITOR_MODE:-single}}" in
             # e.g. via --expand or by hand) never changes the RDP canvas.
             MON_FLAGS=("/size:${_SPAN_W}x${_SPAN_H}" "+dynamic-resolution")
             log_event "INFO" "Modo span: monitores [$_span_ids] -> canvas ${_SPAN_W}x${_SPAN_H} en (${_SPAN_X},${_SPAN_Y}), +dynamic-resolution."
+            # T11-A2c: under niri the canvas is RDP_SIZE when valid, else the
+            # combined canvas above (sum w x max h), fixed and scaled to the
+            # ONE host window (/size + /smart-sizing; the smart-sizing flag is
+            # forced below through the existing exclusion).
+            if [ "${COMPOSITOR:-}" = "niri" ]; then
+                _RDP_CANVAS_W="${_RDP_SIZE_W:-$_SPAN_W}"
+                _RDP_CANVAS_H="${_RDP_SIZE_H:-$_SPAN_H}"
+                MON_FLAGS=("/size:${_RDP_CANVAS_W}x${_RDP_CANVAS_H}")
+                _RDP_FIXED=1
+                log_event "INFO" "Modo span bajo niri: UNA ventana en ${_SPAN_HOST_ID:-?} con canvas ${_RDP_CANVAS_W}x${_RDP_CANVAS_H} escalado (ajuste: ${_RDP_FIT_EFF}); una ventana no puede cruzar monitores en niri."
+            fi
         else
             log_event "WARN" "Modo span: no se pudo calcular el canvas (compositor/jq). Fallback a multi-monitor."
             if [ "${_eff_client:-x11}" = "sdl" ]; then
@@ -1692,6 +1743,12 @@ fi
 
 # SMART_SIZING: profile key, CLI flag o Quickshell switch
 _eff_smart_sizing="${SMART_SIZING_OVERRIDE:-${QS_SMART_SIZING:-${SMART_SIZING:-0}}}"
+# T11-A2b: a fixed canvas under niri (RDP_SIZE / the combined span canvas) is
+# scaled to the window by the client — force smart-sizing so the exclusion
+# below (it drops +dynamic-resolution) remains the single decision point.
+if [ "${_RDP_FIXED:-}" = "1" ]; then
+    _eff_smart_sizing=1
+fi
 if [ "$_eff_smart_sizing" = "1" ]; then
     if ! printf '%s\n' "${EXTRA_FLAGS[@]}" | grep -qE '^/smart-sizing(:|$)'; then
         EXTRA_FLAGS+=("/smart-sizing")
@@ -1817,7 +1874,9 @@ if [ "${COMPOSITOR:-}" != "none" ]; then
     if [ "${COMPOSITOR:-}" = "niri" ]; then
         case "${_EFF_MODE:-multi}" in
             single) _S7_TARGET="${_SINGLE_OUTPUT_ID:-}" ;;
-            span)   _S7_TARGET="${_SPAN_ANCHOR_ID:-}" ;;
+            # T11-A2c: ONE window on ONE host monitor under niri (the largest
+            # selected one); the canvas anchor is only the fallback.
+            span)   _S7_TARGET="${_SPAN_HOST_ID:-${_SPAN_ANCHOR_ID:-}}" ;;
             *)      _S7_TARGET="" ;;
         esac
         if [ -n "$_S7_TARGET" ]; then
@@ -1927,7 +1986,45 @@ if [ "${COMPOSITOR:-}" != "none" ]; then
             log_event "INFO" "Ventana $WM_CLASS multi-monitor: floating y posicionada en (${_MULTI_X:-0},${_MULTI_Y:-0})." 2>/dev/null || true
         fi
     elif [ "${COMPOSITOR:-}" = "niri" ]; then
-        if [ "${FULLSCREEN:-1}" = "1" ]; then
+        # T11-A2d (S10): with a FIXED canvas (single + RDP_SIZE, or span) the
+        # window is fitted to its HOST monitor with the window geometry itself
+        # (the client has no letterbox/stretch flag): bands = remote aspect
+        # ratio fitted + centered, stretch = fills the usable area. Order is
+        # float -> resize -> move (move-floating-window coordinates are
+        # ABSOLUTE and monitor-view-local, D8). RDP_BAR_MARGIN (env override,
+        # default 26 = the layer-shell bar zone niri clamps floating windows
+        # below, measured live) keeps the window out of the bar. The dims come
+        # from the canonical model (logical px). Any failure WARNs and falls
+        # back to the previous behavior — never an abort.
+        _fit_done=""
+        if [ "${_RDP_FIXED:-}" = "1" ] && [ -n "${_RDP_CANVAS_W:-}" ]; then
+            case "${_EFF_MODE:-}" in
+                single) _FIT_HOST="${_SINGLE_OUTPUT_ID:-}" ;;
+                span)   _FIT_HOST="${_SPAN_HOST_ID:-${_SPAN_ANCHOR_ID:-}}" ;;
+                *)      _FIT_HOST="" ;;
+            esac
+            if [ -n "$_FIT_HOST" ] \
+               && _fit_dims=$(get_monitors_json | jq -r --arg id "$_FIT_HOST" '[.[] | select((.id | tostring) == $id)][0] | "\(.w) \(.h)"' 2>/dev/null) \
+               && read -r _fit_mw _fit_mh <<< "$_fit_dims" \
+               && _fit_geo=$(compute_fit_geometry "$_fit_mw" "$_fit_mh" "$_RDP_CANVAS_W" "$_RDP_CANVAS_H" "$_RDP_FIT_EFF" "${RDP_BAR_MARGIN:-26}") \
+               && read -r _fit_w _fit_h _fit_x _fit_y <<< "$_fit_geo"; then
+                dispatch_float
+                dispatch_resize "$_fit_w" "$_fit_h"
+                dispatch_move "$_fit_x" "$_fit_y"
+                _fit_done=1
+                log_event "INFO" "Ventana $WM_CLASS ajustada (${_RDP_FIT_EFF}) a ${_fit_w}x${_fit_h} en (${_fit_x},${_fit_y}) sobre $_FIT_HOST; canvas ${_RDP_CANVAS_W}x${_RDP_CANVAS_H}." 2>/dev/null || true
+                # SETTLE RE-APPLY: the SDL window renegotiates right after the
+                # RDP handshake and can undo the first resize/move (same
+                # mechanism as the hypr span retry) — both are idempotent.
+                sleep 1.5
+                dispatch_resize "$_fit_w" "$_fit_h"
+                dispatch_move "$_fit_x" "$_fit_y"
+            else
+                log_event "WARN" "Ventana $WM_CLASS: no se pudo ajustar la ventana al canvas ${_RDP_CANVAS_W}x${_RDP_CANVAS_H} (host '${_FIT_HOST:-?}' sin dimensiones válidas); se mantiene el comportamiento anterior." 2>/dev/null || true
+            fi
+            unset _FIT_HOST _fit_dims _fit_mw _fit_mh _fit_geo _fit_w _fit_h _fit_x _fit_y
+        fi
+        if [ -z "${_fit_done:-}" ] && [ "${FULLSCREEN:-1}" = "1" ]; then
             dispatch_fullscreen
             log_event "INFO" "Ventana $WM_CLASS fullscreen bajo niri." 2>/dev/null || true
         fi

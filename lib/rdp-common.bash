@@ -54,6 +54,8 @@ declare -gA _PROFILE_KEYS=(
   [DISABLE_DPI]=1
   [FULLSCREEN]=1
   [SMART_SIZING]=1
+  [RDP_SIZE]=1
+  [RDP_FIT]=1
 )
 
 # ---------------------------------------------------------------------------
@@ -1797,4 +1799,81 @@ sdl_monitor_ids_for() {
     | sort_by(.x) | map(.sdl) | join(",")' 2>/dev/null) || return 1
   [ -n "$out" ] || return 1
   printf '%s' "$out"
+}
+
+# compute_fit_geometry — window size + local position that fits a fixed RDP
+# canvas into ONE monitor (monitor-layout-menu T11-A, S10 / L13 / L15).
+#
+# Why: under niri a window cannot cross monitors (verified visually), so a
+# fixed RDP resolution — or the combined "one full monitor" canvas — is shown
+# as ONE window on ONE monitor, scaled to fit. sdl-freerdp3 has no
+# letterbox/stretch flag (only /size, +dynamic-resolution, /smart-sizing), so
+# the fit is realized with the WINDOW GEOMETRY itself:
+#   bands   = the window keeps the remote aspect ratio, fitted and centered
+#             (the unused area stays empty = the "bands")
+#   stretch = the window fills the usable monitor area
+#
+# usage: compute_fit_geometry <mon_w> <mon_h> <rdp_w> <rdp_h> [fit] [margin_top]
+#   fit        bands (default, also when empty) | stretch
+#   margin_top rows reserved at the top for a bar zone (default 0); niri
+#              clamps floating windows below its layer-shell bar (live: y=26)
+# stdout: "<win_w> <win_h> <x> <y>" — x,y LOCAL to the monitor (niri
+#   move-floating-window coordinates are monitor-view-local, D8).
+# Integer math only (floor). rc!=0 and NO stdout on any invalid input.
+compute_fit_geometry() {
+  local mw="${1:-}" mh="${2:-}" rw="${3:-}" rh="${4:-}" fit="${5:-bands}" mt="${6:-0}"
+  local v ah w h x y
+  [ -n "$fit" ] || fit=bands
+  [ -n "$mt" ] || mt=0
+  for v in "$mw" "$mh" "$rw" "$rh" "$mt"; do
+    [[ "$v" =~ ^[0-9]+$ ]] || return 1
+  done
+  [ "$mw" -gt 0 ] && [ "$mh" -gt 0 ] && [ "$rw" -gt 0 ] && [ "$rh" -gt 0 ] || return 1
+  ah=$((mh - mt))
+  [ "$ah" -gt 0 ] || return 1
+  case "$fit" in
+    stretch)
+      w="$mw"; h="$ah"; x=0; y="$mt"
+      ;;
+    bands)
+      # width-limited when mw/rw <= ah/rh  <=>  mw*rh <= ah*rw
+      if [ $((mw * rh)) -le $((ah * rw)) ]; then
+        w="$mw"
+        h=$((mw * rh / rw))
+      else
+        h="$ah"
+        w=$((ah * rw / rh))
+      fi
+      [ "$w" -gt 0 ] && [ "$h" -gt 0 ] || return 1
+      x=$(((mw - w) / 2))
+      y=$((mt + (ah - h) / 2))
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  printf '%s %s %s %s' "$w" "$h" "$x" "$y"
+}
+
+# parse_rdp_size — validate the RDP_SIZE profile value (monitor-layout-menu
+# T11-A2b, S10). A fixed remote resolution must be a clean `<w>x<h>`.
+#
+# usage: parse_rdp_size <value>
+# stdout: "<w> <h>" as plain DECIMALS (leading zeros normalized — bash would
+#   otherwise read 0108 as an invalid octal literal) and rc 0; rc!=0 and NO
+#   stdout for anything else: empty, non-numeric, a zero side, extra parts,
+#   surrounding whitespace, or a side above 32766 (the RDP desktop limit).
+# The digit-run length is bounded BEFORE any arithmetic so an absurd value
+# can never wrap bash's 64-bit math silently. The engine WARNs and stays in
+# dynamic-resolution when this fails — never an abort.
+parse_rdp_size() {
+  local v="${1:-}" pw ph w h
+  [[ "$v" =~ ^([0-9]+)x([0-9]+)$ ]] || return 1
+  pw="${BASH_REMATCH[1]}"
+  ph="${BASH_REMATCH[2]}"
+  [ "${#pw}" -le 9 ] && [ "${#ph}" -le 9 ] || return 1
+  w=$((10#$pw))
+  h=$((10#$ph))
+  [ "$w" -gt 0 ] && [ "$h" -gt 0 ] && [ "$w" -le 32766 ] && [ "$h" -le 32766 ] || return 1
+  printf '%s %s' "$w" "$h"
 }

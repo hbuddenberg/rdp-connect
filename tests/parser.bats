@@ -234,3 +234,49 @@ _parse_and_get_value() {
   ' _ "${LIB_FILE}" "${fixture_file}" "${mode}" "${var}"
   rm -f "${fixture_file}"
 }
+
+# ============================================================================
+# T11-A2a (monitor-layout-menu S10): RDP_SIZE / RDP_FIT profile keys
+# ============================================================================
+# RDP_SIZE = fixed remote resolution WxH (empty = dynamic, today's behavior);
+# RDP_FIT  = bands|stretch (how the single window fits the monitor under
+# niri). They join the allowlist; the security model is unchanged: any OTHER
+# key is still rejected, nothing is sourced or eval'd.
+
+# _t11_value <profile-text> <VAR>: parse the text as a profile under `set -u`
+# and print "<rc>|<value of VAR>" (the shared helper only reports rc).
+_t11_value() {
+  local f
+  f="$(mktemp)"
+  printf '%b' "$1" > "$f"
+  run --separate-stderr bash -c 'set -u
+    source "$1"
+    parse_env_safe "$2" profile; rc=$?
+    v="${!3-<unset>}"
+    printf "%d|%s\n" "$rc" "$v"' _ "${LIB_FILE}" "$f" "$2"
+  rm -f "$f"
+}
+
+@test "T11: RDP_SIZE is an allowlisted profile key (value kept verbatim)" {
+  _t11_value 'RDP_SIZE=5760x1080\n' RDP_SIZE
+  assert_success
+  [ "${lines[0]}" = "0|5760x1080" ]
+}
+
+@test "T11: RDP_FIT is an allowlisted profile key (value kept verbatim)" {
+  _t11_value 'RDP_FIT=stretch\n' RDP_FIT
+  assert_success
+  [ "${lines[0]}" = "0|stretch" ]
+}
+
+@test "T11: a look-alike key RDP_SIZES is still rejected (allowlist is exact)" {
+  parse_env_safe_under_setu 'RDP_SIZES=1x1\n' profile
+  assert_success
+  [ "${lines[0]%$'\t'*}" = "1" ]
+}
+
+@test "T11: the new keys do not widen the i18n allowlist (only MSG_* there)" {
+  parse_env_safe_under_setu 'RDP_SIZE=1920x1080\n' i18n
+  assert_success
+  [ "${lines[0]%$'\t'*}" = "1" ]
+}

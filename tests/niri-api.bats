@@ -468,8 +468,168 @@ EOF
     || fail "span mode does not derive the S7 anchor output"
   grep -qF 'sort_by(.x, .y)' <<< "$span_arm" \
     || fail "span S7 anchor must be min x, tiebreak min y (canvas anchor semantics)"
-  grep -qF '_S7_TARGET="${_SPAN_ANCHOR_ID:-}"' "$engine" \
-    || fail "span under niri must run the S7 step on the canvas anchor"
+  # T11-A2c (retargeted): the S7 step in span now runs on the ONE host
+  # monitor of the fixed canvas (largest selected area); the canvas anchor
+  # stays only as the fallback when no host could be derived.
+  grep -qF '_S7_TARGET="${_SPAN_HOST_ID:-${_SPAN_ANCHOR_ID:-}}"' "$engine" \
+    || fail "span under niri must run the S7 step on the host monitor (anchor as fallback)"
   [ "$(grep -vE '^[[:space:]]*#' "$engine" | grep -cF 'resolve_trailing_workspace "$_S7_TARGET"')" = "1" ] \
-    || fail "the S7 dispatch site must exist exactly once (one step, anchor output only)"
+    || fail "the S7 dispatch site must exist exactly once (one step, one output only)"
+}
+
+@test "t11_span_host_is_the_largest_selected_monitor_derived_from_the_subset" {
+  # T11-A2c: ONE window on ONE host monitor under niri = the SELECTED monitor
+  # with the largest area (w*h), tie -> leftmost x — derived from the subset
+  # json only, never from all detected monitors.
+  local engine="${REPO_ROOT}/engine/rdp-connect" span_arm
+  span_arm=$(awk '/^    span\)/,/^        ;;/' "$engine")
+  [ -n "$span_arm" ] || fail "span case arm not found"
+  grep -qF '_SPAN_HOST_ID=$(printf '"'"'%s'"'"' "${_span_json:-[]}"' <<< "$span_arm" \
+    || fail "span host is not derived from the SELECTED subset json"
+  grep -qF 'sort_by([-(.w * .h), .x])' <<< "$span_arm" \
+    || fail "span host must be largest area, tiebreak leftmost x"
+}
+
+@test "t11_span_host_jq_picks_the_largest_area_with_a_leftmost_tiebreak" {
+  # Behavioral check of the exact jq program the engine uses.
+  local subset prog='sort_by([-(.w * .h), .x]) | .[0].id // empty'
+  subset='[{"id":"DP-3","x":0,"w":1920,"h":1080},{"id":"DP-8","x":1920,"w":2560,"h":1440},{"id":"DP-7","x":4480,"w":1920,"h":1080}]'
+  [ "$(printf '%s' "$subset" | jq -r "$prog")" = "DP-8" ]
+  # equal areas -> the leftmost x wins, whatever the array order
+  subset='[{"id":"B","x":4480,"w":1920,"h":1080},{"id":"A","x":0,"w":1920,"h":1080}]'
+  [ "$(printf '%s' "$subset" | jq -r "$prog")" = "A" ]
+  # a monitor that was NOT selected is never a candidate (subset only)
+  subset='[{"id":"DP-3","x":0,"w":1920,"h":1080},{"id":"DP-7","x":4480,"w":1920,"h":1080}]'
+  [ "$(printf '%s' "$subset" | jq -r "$prog")" = "DP-3" ]
+  # empty subset -> empty id (the engine then falls back to the anchor)
+  [ -z "$(printf '[]' | jq -r "$prog")" ]
+}
+
+# ============================================================================
+# T11-A2b (monitor-layout-menu S10): fixed RDP resolution under niri
+# ============================================================================
+# Under niri a window cannot cross monitors (visually verified), so a fixed
+# resolution / the combined canvas is ONE window on ONE monitor, scaled:
+# /size:WxH + /smart-sizing instead of +dynamic-resolution. Hypr/none flags
+# stay BYTE-IDENTICAL (PRESERVE pins below are green on the base).
+
+@test "t11_engine_validates_rdp_size_and_rdp_fit_with_a_warn_and_a_safe_default" {
+  local engine="${REPO_ROOT}/engine/rdp-connect"
+  grep -qF 'parse_rdp_size "$RDP_SIZE"' "$engine" \
+    || fail "RDP_SIZE is not validated through lib parse_rdp_size"
+  grep -qF "RDP_SIZE='\${RDP_SIZE}' inválido" "$engine" \
+    || fail "invalid RDP_SIZE must WARN naming the value"
+  grep -qF "RDP_FIT='\${RDP_FIT}' inválido" "$engine" \
+    || fail "invalid RDP_FIT must WARN naming the value"
+  # the RDP_FIT case accepts exactly bands|stretch (and empty -> bands)
+  grep -qF 'stretch)  _RDP_FIT_EFF=stretch ;;' "$engine" || fail "stretch branch missing"
+  grep -qF '""|bands) _RDP_FIT_EFF=bands ;;' "$engine" || fail "bands/empty branch missing"
+}
+
+@test "t11_niri_single_with_a_fixed_size_uses_size_and_smart_sizing_not_dynamic" {
+  local engine="${REPO_ROOT}/engine/rdp-connect" line
+  line=$(grep -F 'MON_FLAGS=("/size:${_RDP_SIZE_W}x${_RDP_SIZE_H}")' "$engine" || true)
+  [ -n "$line" ] || fail "niri single fixed-size flag array not found"
+  [[ "$line" != *'+dynamic-resolution'* ]] || fail "a fixed /size must NOT carry +dynamic-resolution"
+  # it is gated on niri AND a valid fixed size, and marks the fixed canvas
+  grep -B4 -F 'MON_FLAGS=("/size:${_RDP_SIZE_W}x${_RDP_SIZE_H}")' "$engine" \
+    | grep -qF '"${COMPOSITOR:-}" = "niri"' || fail "fixed-size flags are not gated on COMPOSITOR=niri"
+  grep -qF '_RDP_FIXED=1' "$engine" || fail "the fixed canvas is not marked (_RDP_FIXED)"
+}
+
+@test "t11_a_fixed_canvas_forces_smart_sizing_through_the_existing_exclusion" {
+  local engine="${REPO_ROOT}/engine/rdp-connect"
+  # _eff_smart_sizing is forced to 1 when a niri fixed canvas applies, so the
+  # EXISTING /smart-sizing + +dynamic-resolution exclusion stays the single
+  # place that decides the flag set (no second code path).
+  grep -A6 '_eff_smart_sizing="${SMART_SIZING_OVERRIDE' "$engine" \
+    | grep -qF '"${_RDP_FIXED:-}" = "1"' || fail "fixed canvas does not force smart-sizing"
+}
+
+@test "t11_niri_span_uses_the_fixed_or_combined_canvas_with_size_and_smart_sizing" {
+  local engine="${REPO_ROOT}/engine/rdp-connect"
+  grep -qF 'MON_FLAGS=("/size:${_RDP_CANVAS_W}x${_RDP_CANVAS_H}")' "$engine" \
+    || fail "niri span canvas flag array missing"
+  # canvas = RDP_SIZE when valid, else the combined (sum w x max h) canvas
+  grep -qF '_RDP_CANVAS_W="${_RDP_SIZE_W:-$_SPAN_W}"' "$engine" \
+    || fail "span canvas does not default to the combined canvas"
+}
+
+@test "t11_preserve_hypr_and_none_flag_arrays_are_byte_identical" {
+  # PRESERVE pins — green on the base; they must stay green.
+  local engine="${REPO_ROOT}/engine/rdp-connect"
+  grep -qF 'MON_FLAGS=("${fs_flag[@]}" "+dynamic-resolution")' "$engine" \
+    || fail "single-mode flag array (hypr/none) changed"
+  grep -qF 'MON_FLAGS=("/size:${_SPAN_W}x${_SPAN_H}" "+dynamic-resolution")' "$engine" \
+    || fail "span-mode flag array (hypr) changed"
+}
+
+# ============================================================================
+# T11-A2d (monitor-layout-menu S10): geometry at launch under niri
+# ============================================================================
+# The launch dispatcher's float/resize/move block was hypr-ONLY, so under niri
+# the window opened wherever it landed (live: tiled 1880x1014). With a fixed
+# canvas (single + RDP_SIZE, or span) the niri branch now fits the window to
+# its HOST monitor with compute_fit_geometry: float -> resize -> move
+# (move-floating-window coordinates are absolute and monitor-view-local, D8).
+# The fullscreen path stays ONLY for the case where no fit was applied.
+
+_t11_niri_branch() {
+  # the niri arm of the background dispatcher (after the hypr arm)
+  awk '/^    elif \[ "\$\{COMPOSITOR:-\}" = "niri" \]; then$/,/^    fi$/' "${REPO_ROOT}/engine/rdp-connect"
+}
+
+@test "t11_niri_dispatcher_fits_the_window_with_compute_fit_geometry" {
+  local blk
+  blk=$(_t11_niri_branch)
+  [ -n "$blk" ] || fail "niri dispatcher branch not found"
+  grep -qF 'compute_fit_geometry "$_fit_mw" "$_fit_mh" "$_RDP_CANVAS_W" "$_RDP_CANVAS_H" "$_RDP_FIT_EFF" "${RDP_BAR_MARGIN:-26}"' <<< "$blk" \
+    || fail "niri branch does not fit via compute_fit_geometry(host dims, canvas, fit, bar margin)"
+  # host: single -> the resolved single output, span -> the host monitor
+  grep -qF 'single) _FIT_HOST="${_SINGLE_OUTPUT_ID:-}"' <<< "$blk" || fail "single host not wired"
+  grep -qF 'span)   _FIT_HOST="${_SPAN_HOST_ID:-${_SPAN_ANCHOR_ID:-}}"' <<< "$blk" || fail "span host not wired"
+}
+
+@test "t11_niri_fit_order_is_float_then_resize_then_move" {
+  local blk f r m
+  blk=$(_t11_niri_branch)
+  [ -n "$blk" ] || fail "niri dispatcher branch not found"
+  f=$(grep -n 'dispatch_float$' <<< "$blk" | head -1 | cut -d: -f1)
+  r=$(grep -n 'dispatch_resize "$_fit_w" "$_fit_h"' <<< "$blk" | head -1 | cut -d: -f1)
+  m=$(grep -n 'dispatch_move "$_fit_x" "$_fit_y"' <<< "$blk" | head -1 | cut -d: -f1)
+  [ -n "$f" ] && [ -n "$r" ] && [ -n "$m" ] || fail "float/resize/move calls missing (f=$f r=$r m=$m)"
+  [ "$f" -lt "$r" ] && [ "$r" -lt "$m" ] || fail "order must be float < resize < move (f=$f r=$r m=$m)"
+}
+
+@test "t11_niri_fullscreen_only_runs_when_no_fit_was_applied" {
+  local blk
+  blk=$(_t11_niri_branch)
+  [ -n "$blk" ] || fail "niri dispatcher branch not found"
+  grep -qF '_fit_done=1' <<< "$blk" || fail "fit success is not recorded (_fit_done)"
+  grep -B2 'dispatch_fullscreen' <<< "$blk" | grep -qF '[ -z "${_fit_done:-}" ]' \
+    || fail "dispatch_fullscreen must be guarded by an unfitted window"
+}
+
+@test "t11_niri_fit_failure_warns_and_falls_back_never_aborts" {
+  local blk
+  blk=$(_t11_niri_branch)
+  grep -qF 'no se pudo ajustar la ventana' <<< "$blk" || fail "fallback WARN missing"
+}
+
+@test "t11_niri_fit_reapplies_once_after_the_sdl_settle" {
+  # the SDL window renegotiates right after the RDP handshake (same reason as
+  # the hypr span retry) — resize+move are idempotent, so they run once more.
+  local blk
+  blk=$(_t11_niri_branch)
+  grep -qF 'sleep 1.5' <<< "$blk" || fail "settle delay missing in the niri fit"
+  [ "$(grep -cF 'dispatch_resize "$_fit_w" "$_fit_h"' <<< "$blk")" = "2" ] \
+    || fail "resize must run twice (initial + settle re-apply)"
+}
+
+@test "t11_preserve_hypr_geometry_blocks_are_untouched" {
+  # PRESERVE pins — green on the base; they must stay green.
+  local engine="${REPO_ROOT}/engine/rdp-connect"
+  grep -qF 'dispatch_resize "${_SPAN_W:-0}" "${_SPAN_H:-0}"' "$engine" || fail "hypr span resize changed"
+  grep -qF 'dispatch_move "${_SPAN_X:-0}" "${_SPAN_Y:-0}"' "$engine" || fail "hypr span move changed"
+  grep -qF 'dispatch_move "${_MULTI_X:-0}" "${_MULTI_Y:-0}"' "$engine" || fail "hypr multi move changed"
 }

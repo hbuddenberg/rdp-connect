@@ -310,11 +310,7 @@ _dispositivos_block() {
     grep -qF 'ComboBox' <<< "$block" || fail "size picker (ComboBox) missing from RESOLUCIONES"
     grep -qF 'root.rdpSizePresets' <<< "$block" \
         || fail "picker presets are not built from the union of all outputs' modes"
-    # T11-B2: the section now also holds two small chip rows (mode, fit) built
-    # with Repeater over STATIC two-item lists. What L10 forbids is per-OUTPUT
-    # grouping, so this pin forbids a Repeater DRIVEN BY the monitors or the
-    # per-output modes (the original intent), not Repeater as such.
-    if grep -A3 'Repeater' <<< "$block" | grep -qE 'model: *root\.(monitors|outputModes)'; then
+    if grep -qF 'Repeater' <<< "$block"; then
         fail "per-output grouping must be removed (L10: single session-wide picker)"
     fi
     grep -qF 'root.setRdpSize' <<< "$block" \
@@ -660,15 +656,20 @@ FOO="bar'
   local blk
   blk=$(awk '/BEGIN RESOLUCIONES SECTION/,/END RESOLUCIONES SECTION/' "$QML")
   [ -n "$blk" ] || fail "RESOLUCIONES section not found"
-  # mode: dynamic vs fixed (scaled)
-  grep -qF 'root.optRdpMode = "dynamic"' <<< "$blk" || fail "dynamic mode control missing"
-  grep -qF 'root.optRdpMode = "fixed"' <<< "$blk" || fail "fixed mode control missing"
+  # mode: dynamic vs fixed (scaled) — a SWITCH (same card + Switch idiom as
+  # the device toggles), not a pair of buttons.
+  grep -qF 'Switch { checked: root.optRdpMode === "fixed"' <<< "$blk" || fail "fixed-resolution Switch missing"
+  grep -qF 'root.optRdpMode = checked ? "fixed" : "dynamic"' <<< "$blk" || fail "mode Switch does not drive optRdpMode"
   # the resolution input only matters in fixed mode
   grep -qF 'visible: root.optRdpMode === "fixed"' <<< "$blk" || fail "resolution/fit controls are not gated on fixed mode"
   grep -qF 'root.optRdpSize' <<< "$blk" || fail "the resolution is not bound to optRdpSize"
   # fit: bands vs stretch
-  grep -qF 'root.optRdpFit = "bands"' <<< "$blk" || fail "bands control missing"
-  grep -qF 'root.optRdpFit = "stretch"' <<< "$blk" || fail "stretch control missing"
+  grep -qF 'Switch { checked: root.optRdpFit === "stretch"' <<< "$blk" || fail "stretch Switch missing"
+  grep -qF 'root.optRdpFit = checked ? "stretch" : "bands"' <<< "$blk" || fail "fit Switch does not drive optRdpFit"
+  # the user asked for switches, not buttons: no chip delegates for these
+  if grep -qE 'rdpModeChip|rdpFitChip' <<< "$blk"; then
+    fail "the mode/fit controls must be Switches, not chip buttons"
+  fi
 }
 
 @test "qml_resoluciones_offers_the_combined_canvas_for_two_or_more_screens" {

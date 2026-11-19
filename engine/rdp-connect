@@ -1627,7 +1627,6 @@ case "${MONITOR_MODE_OVERRIDE:-${MONITOR_MODE:-single}}" in
             # without it, dragging the floating window's edges (post-launch,
             # e.g. via --expand or by hand) never changes the RDP canvas.
             MON_FLAGS=("/size:${_SPAN_W}x${_SPAN_H}" "+dynamic-resolution")
-            log_event "INFO" "Modo span: monitores [$_span_ids] -> canvas ${_SPAN_W}x${_SPAN_H} en (${_SPAN_X},${_SPAN_Y}), +dynamic-resolution."
             # T11-A2c: under niri the canvas is RDP_SIZE when valid, else the
             # combined canvas above (sum w x max h), fixed and scaled to the
             # ONE host window (/size + /smart-sizing; the smart-sizing flag is
@@ -1638,6 +1637,8 @@ case "${MONITOR_MODE_OVERRIDE:-${MONITOR_MODE:-single}}" in
                 MON_FLAGS=("/size:${_RDP_CANVAS_W}x${_RDP_CANVAS_H}")
                 _RDP_FIXED=1
                 log_event "INFO" "Modo span bajo niri: UNA ventana en ${_SPAN_HOST_ID:-?} con canvas ${_RDP_CANVAS_W}x${_RDP_CANVAS_H} escalado (ajuste: ${_RDP_FIT_EFF}); una ventana no puede cruzar monitores en niri."
+            else
+                log_event "INFO" "Modo span: monitores [$_span_ids] -> canvas ${_SPAN_W}x${_SPAN_H} en (${_SPAN_X},${_SPAN_Y}), +dynamic-resolution."
             fi
         else
             log_event "WARN" "Modo span: no se pudo calcular el canvas (compositor/jq). Fallback a multi-monitor."

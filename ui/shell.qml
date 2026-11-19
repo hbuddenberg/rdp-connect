@@ -1126,45 +1126,20 @@ PanelWindow {
                             color: root.colMuted
                         }
 
-                        RowLayout {
+                        Rectangle {
                             Layout.fillWidth: true
-                            spacing: 8
-
-                            Repeater {
-                                model: [
-                                    { id: "dynamic", label: "Dinámico (sigue la ventana)" },
-                                    { id: "fixed", label: "Fijo (escalado a la ventana)" }
-                                ]
-                                delegate: Rectangle {
-                                    id: rdpModeChip
-                                    Layout.fillWidth: true
-                                    height: 32
-                                    radius: 4
-                                    property bool isSelected: root.optRdpMode === modelData.id
-                                    color: isSelected ? root.colAccent : root.colCard
-                                    border.color: isSelected ? root.colAccent : root.colBorder
-                                    border.width: 1
-
-                                    Text {
-                                        anchors.centerIn: parent
-                                        text: modelData.label
-                                        font.pixelSize: 11
-                                        font.bold: rdpModeChip.isSelected
-                                        color: rdpModeChip.isSelected ? "#000000" : root.colFg
-                                    }
-
-                                    MouseArea {
-                                        anchors.fill: parent
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: {
-                                            if (modelData.id === "fixed") {
-                                                root.optRdpMode = "fixed";
-                                            } else {
-                                                root.optRdpMode = "dynamic";
-                                            }
-                                        }
-                                    }
-                                }
+                            height: 44
+                            radius: 4
+                            color: root.colCard
+                            border.color: root.colBorder
+                            RowLayout {
+                                anchors.fill: parent
+                                anchors.leftMargin: 12
+                                anchors.rightMargin: 12
+                                spacing: 10
+                                Text { text: "󰍹"; font.pixelSize: 15; color: root.colAccent }
+                                Text { text: "Resolución fija (escalada a la ventana)"; color: root.colFg; font.pixelSize: 12; Layout.fillWidth: true; elide: Text.ElideNone }
+                                Switch { checked: root.optRdpMode === "fixed"; onToggled: root.optRdpMode = checked ? "fixed" : "dynamic" }
                             }
                         }
 
@@ -1220,45 +1195,20 @@ PanelWindow {
                                 wrapMode: Text.WordWrap
                             }
 
-                            RowLayout {
+                            Rectangle {
                                 Layout.fillWidth: true
-                                spacing: 8
-
-                                Repeater {
-                                    model: [
-                                        { id: "bands", label: "Bandas (mantiene la proporción)" },
-                                        { id: "stretch", label: "Estirar (llena la pantalla)" }
-                                    ]
-                                    delegate: Rectangle {
-                                        id: rdpFitChip
-                                        Layout.fillWidth: true
-                                        height: 32
-                                        radius: 4
-                                        property bool isSelected: root.optRdpFit === modelData.id
-                                        color: isSelected ? root.colAccent : root.colCard
-                                        border.color: isSelected ? root.colAccent : root.colBorder
-                                        border.width: 1
-
-                                        Text {
-                                            anchors.centerIn: parent
-                                            text: modelData.label
-                                            font.pixelSize: 11
-                                            font.bold: rdpFitChip.isSelected
-                                            color: rdpFitChip.isSelected ? "#000000" : root.colFg
-                                        }
-
-                                        MouseArea {
-                                            anchors.fill: parent
-                                            cursorShape: Qt.PointingHandCursor
-                                            onClicked: {
-                                                if (modelData.id === "stretch") {
-                                                    root.optRdpFit = "stretch";
-                                                } else {
-                                                    root.optRdpFit = "bands";
-                                                }
-                                            }
-                                        }
-                                    }
+                                height: 44
+                                radius: 4
+                                color: root.colCard
+                                border.color: root.colBorder
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 12
+                                    anchors.rightMargin: 12
+                                    spacing: 10
+                                    Text { text: "󰹑"; font.pixelSize: 15; color: root.colAccent }
+                                    Text { text: "Estirar a toda la pantalla (apagado: bandas)"; color: root.colFg; font.pixelSize: 12; Layout.fillWidth: true; elide: Text.ElideNone }
+                                    Switch { checked: root.optRdpFit === "stretch"; onToggled: root.optRdpFit = checked ? "stretch" : "bands" }
                                 }
                             }
                         }

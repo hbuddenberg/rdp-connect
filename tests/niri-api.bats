@@ -651,3 +651,14 @@ _t11_niri_branch() {
     fail "a move still uses the unconverted monitor-coordinate y"
   fi
 }
+
+@test "t11_span_log_does_not_claim_dynamic_resolution_under_niri" {
+  # Wart: under niri the span flags are /size + /smart-sizing, yet the generic
+  # 'Modo span ... +dynamic-resolution' line was logged anyway. The generic
+  # line must now live in the NON-niri branch only.
+  local engine="${REPO_ROOT}/engine/rdp-connect" n
+  n=$(grep -cF 'log_event "INFO" "Modo span: monitores [$_span_ids] -> canvas ${_SPAN_W}x${_SPAN_H} en (${_SPAN_X},${_SPAN_Y}), +dynamic-resolution."' "$engine")
+  [ "$n" = "1" ] || fail "the generic span log line must exist exactly once (found $n)"
+  grep -B2 -F 'log_event "INFO" "Modo span: monitores [$_span_ids] -> canvas ${_SPAN_W}x${_SPAN_H} en (${_SPAN_X},${_SPAN_Y}), +dynamic-resolution."' "$engine" \
+    | grep -qF 'else' || fail "the +dynamic-resolution line is still logged under niri (it must sit in the else branch)"
+}

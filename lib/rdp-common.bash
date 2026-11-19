@@ -1817,8 +1817,10 @@ sdl_monitor_ids_for() {
 #   fit        bands (default, also when empty) | stretch
 #   margin_top rows reserved at the top for a bar zone (default 0); niri
 #              clamps floating windows below its layer-shell bar (live: y=26)
-# stdout: "<win_w> <win_h> <x> <y>" — x,y LOCAL to the monitor (niri
-#   move-floating-window coordinates are monitor-view-local, D8).
+# stdout: "<win_w> <win_h> <x> <y>" — x,y in MONITOR coordinates (y already
+#   includes margin_top). NOTE for niri callers: move-floating-window takes
+#   WORK-AREA coordinates (measured live: -y 0 lands at y=26 under the bar),
+#   so the caller subtracts margin_top from y before moving.
 # Integer math only (floor). rc!=0 and NO stdout on any invalid input.
 compute_fit_geometry() {
   local mw="${1:-}" mh="${2:-}" rw="${3:-}" rh="${4:-}" fit="${5:-bands}" mt="${6:-0}"
@@ -1828,6 +1830,14 @@ compute_fit_geometry() {
   for v in "$mw" "$mh" "$rw" "$rh" "$mt"; do
     [[ "$v" =~ ^[0-9]+$ ]] || return 1
   done
+  # Digit runs are bounded BEFORE any arithmetic and normalized to plain
+  # decimals: the margin comes from the environment (RDP_BAR_MARGIN), and in
+  # bash arithmetic "08" is an invalid octal literal while "026" silently
+  # means 22.
+  for v in "$mw" "$mh" "$rw" "$rh" "$mt"; do
+    [ "${#v}" -le 9 ] || return 1
+  done
+  mw=$((10#$mw)); mh=$((10#$mh)); rw=$((10#$rw)); rh=$((10#$rh)); mt=$((10#$mt))
   [ "$mw" -gt 0 ] && [ "$mh" -gt 0 ] && [ "$rw" -gt 0 ] && [ "$rh" -gt 0 ] || return 1
   ah=$((mh - mt))
   [ "$ah" -gt 0 ] || return 1

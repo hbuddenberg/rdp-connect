@@ -2008,9 +2008,15 @@ if [ "${COMPOSITOR:-}" != "none" ]; then
                && read -r _fit_mw _fit_mh <<< "$_fit_dims" \
                && _fit_geo=$(compute_fit_geometry "$_fit_mw" "$_fit_mh" "$_RDP_CANVAS_W" "$_RDP_CANVAS_H" "$_RDP_FIT_EFF" "${RDP_BAR_MARGIN:-26}") \
                && read -r _fit_w _fit_h _fit_x _fit_y <<< "$_fit_geo"; then
+                # compute_fit_geometry returns MONITOR coordinates (y includes the
+                # bar margin) but niri's move-floating-window takes WORK-AREA
+                # coordinates: measured live, -y 0 lands at y=26 under the bar and
+                # -y 100 at 126 (a constant offset, not a clamp). Convert ONCE —
+                # otherwise the margin is applied twice (first live run: y=52).
+                _fit_my=$((_fit_y - 10#${RDP_BAR_MARGIN:-26}))
                 dispatch_float
                 dispatch_resize "$_fit_w" "$_fit_h"
-                dispatch_move "$_fit_x" "$_fit_y"
+                dispatch_move "$_fit_x" "$_fit_my"
                 _fit_done=1
                 log_event "INFO" "Ventana $WM_CLASS ajustada (${_RDP_FIT_EFF}) a ${_fit_w}x${_fit_h} en (${_fit_x},${_fit_y}) sobre $_FIT_HOST; canvas ${_RDP_CANVAS_W}x${_RDP_CANVAS_H}." 2>/dev/null || true
                 # SETTLE RE-APPLY: the SDL window renegotiates right after the
@@ -2018,11 +2024,11 @@ if [ "${COMPOSITOR:-}" != "none" ]; then
                 # mechanism as the hypr span retry) — both are idempotent.
                 sleep 1.5
                 dispatch_resize "$_fit_w" "$_fit_h"
-                dispatch_move "$_fit_x" "$_fit_y"
+                dispatch_move "$_fit_x" "$_fit_my"
             else
                 log_event "WARN" "Ventana $WM_CLASS: no se pudo ajustar la ventana al canvas ${_RDP_CANVAS_W}x${_RDP_CANVAS_H} (host '${_FIT_HOST:-?}' sin dimensiones válidas); se mantiene el comportamiento anterior." 2>/dev/null || true
             fi
-            unset _FIT_HOST _fit_dims _fit_mw _fit_mh _fit_geo _fit_w _fit_h _fit_x _fit_y
+            unset _FIT_HOST _fit_dims _fit_mw _fit_mh _fit_geo _fit_w _fit_h _fit_x _fit_y _fit_my
         fi
         if [ -z "${_fit_done:-}" ] && [ "${FULLSCREEN:-1}" = "1" ]; then
             dispatch_fullscreen

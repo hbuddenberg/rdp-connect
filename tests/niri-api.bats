@@ -596,7 +596,7 @@ _t11_niri_branch() {
   [ -n "$blk" ] || fail "niri dispatcher branch not found"
   f=$(grep -n 'dispatch_float$' <<< "$blk" | head -1 | cut -d: -f1)
   r=$(grep -n 'dispatch_resize "$_fit_w" "$_fit_h"' <<< "$blk" | head -1 | cut -d: -f1)
-  m=$(grep -n 'dispatch_move "$_fit_x" "$_fit_y"' <<< "$blk" | head -1 | cut -d: -f1)
+  m=$(grep -n 'dispatch_move "$_fit_x" "$_fit_my"' <<< "$blk" | head -1 | cut -d: -f1)
   [ -n "$f" ] && [ -n "$r" ] && [ -n "$m" ] || fail "float/resize/move calls missing (f=$f r=$r m=$m)"
   [ "$f" -lt "$r" ] && [ "$r" -lt "$m" ] || fail "order must be float < resize < move (f=$f r=$r m=$m)"
 }
@@ -632,4 +632,22 @@ _t11_niri_branch() {
   grep -qF 'dispatch_resize "${_SPAN_W:-0}" "${_SPAN_H:-0}"' "$engine" || fail "hypr span resize changed"
   grep -qF 'dispatch_move "${_SPAN_X:-0}" "${_SPAN_Y:-0}"' "$engine" || fail "hypr span move changed"
   grep -qF 'dispatch_move "${_MULTI_X:-0}" "${_MULTI_Y:-0}"' "$engine" || fail "hypr multi move changed"
+}
+
+@test "t11_niri_move_converts_y_to_work_area_coordinates_not_monitor_coordinates" {
+  # LIVE measurement (2026-11-19): move-floating-window y is relative to the
+  # WORK AREA (below the layer-shell bar): -y 0 -> tile_pos y=26, -y 100 ->
+  # 126 (a constant +26 offset, not a clamp); x has no offset. compute_fit_
+  # geometry returns MONITOR coordinates (y includes the bar margin), so the
+  # engine must subtract the margin once before moving — otherwise the margin
+  # is applied twice (first live run: window at y=52 instead of 26).
+  local blk
+  blk=$(_t11_niri_branch)
+  grep -qF '_fit_my=$((_fit_y - 10#${RDP_BAR_MARGIN:-26}))' <<< "$blk" \
+    || fail "y is not converted to work-area coordinates"
+  [ "$(grep -cF 'dispatch_move "$_fit_x" "$_fit_my"' <<< "$blk")" = "2" ] \
+    || fail "both moves (initial + settle re-apply) must use the converted y"
+  if grep -qF 'dispatch_move "$_fit_x" "$_fit_y"' <<< "$blk"; then
+    fail "a move still uses the unconverted monitor-coordinate y"
+  fi
 }

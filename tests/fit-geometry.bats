@@ -158,3 +158,21 @@ load test_helper
   [ "$status" -eq 0 ]
   [ "$output" = "32766 32766" ]
 }
+
+@test "margin_with_leading_zeros_is_decimal_not_octal" {
+  # RDP_BAR_MARGIN comes from the environment: "08" is an invalid octal
+  # literal and "026" would silently mean 22 in bash arithmetic. Both must be
+  # read as plain decimals (8 and 26).
+  run compute_fit_geometry 1920 1080 1920 1080 stretch 08
+  [ "$status" -eq 0 ]
+  [ "$output" = "1920 1072 0 8" ]
+  run compute_fit_geometry 1920 1080 1920 1080 stretch 026
+  [ "$status" -eq 0 ]
+  [ "$output" = "1920 1054 0 26" ]
+}
+
+@test "dimensions_with_leading_zeros_are_decimal_not_octal" {
+  run compute_fit_geometry 01920 01080 01920 01080 stretch 0
+  [ "$status" -eq 0 ]
+  [ "$output" = "1920 1080 0 0" ]
+}

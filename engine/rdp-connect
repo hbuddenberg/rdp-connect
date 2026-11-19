@@ -675,6 +675,8 @@ QS_DRIVE=""
 QS_USB=""
 QS_WEBCAM=""
 QS_SMART_SIZING=""
+QS_RDP_SIZE=""
+QS_RDP_FIT=""
 QS_MULTIMON=""
 QS_EXTRA_ARGS=""
 
@@ -720,11 +722,15 @@ run_quickshell_selector() {
         if [ -n "$_m_ord" ]; then
             _m_arr=$(jq -nc --arg list "$_m_ord" '$list | split(",")' 2>/dev/null || echo '[]')
         fi
-        local _pclient _pfs
+        local _pclient _pfs _prdp _pfit
         _pclient=$(grep -m1 '^CLIENT=' "$_pf" 2>/dev/null | cut -d= -f2- | sed 's/^"//; s/" *#.*//; s/"$//' || true)
         [ -z "$_pclient" ] && _pclient="x11"
         _pfs=$(grep -m1 '^FULLSCREEN=' "$_pf" 2>/dev/null | cut -d= -f2- | tr -cd '0-9' || echo "1")
         [ -z "$_pfs" ] && _pfs="1"
+        # T11-B1: the per-profile fixed-resolution settings the selector edits
+        # (RDP_SIZE = WxH or empty = dynamic; RDP_FIT = bands|stretch).
+        _prdp=$(grep -m1 '^RDP_SIZE=' "$_pf" 2>/dev/null | cut -d= -f2- | sed 's/^"//; s/" *#.*//; s/"$//' || true)
+        _pfit=$(grep -m1 '^RDP_FIT=' "$_pf" 2>/dev/null | cut -d= -f2- | sed 's/^"//; s/" *#.*//; s/"$//' || true)
 
         p_entries+=( "$(jq -nc \
             --arg name "$_pn" \
@@ -734,6 +740,8 @@ run_quickshell_selector() {
             --arg domain "$_pdom" \
             --arg client "$_pclient" \
             --argjson fullscreen "${_pfs:-1}" \
+            --arg rdp_size "${_prdp:-}" \
+            --arg rdp_fit "${_pfit:-}" \
             --argjson audio "${_pa:-1}" \
             --argjson clipboard "${_pc:-1}" \
             --argjson drive "${_pd:-1}" \
@@ -743,7 +751,7 @@ run_quickshell_selector() {
             --argjson multimon "${_pmultimon:-0}" \
             --arg monitor_mode "${_pmode:-single}" \
             --argjson monitors "${_m_arr}" \
-            '{name: $name, host: $host, user: $user, pass: $pass, domain: $domain, client: $client, fullscreen: $fullscreen, audio: $audio, clipboard: $clipboard, drive: $drive, usb: $usb, webcam: $webcam, smart_sizing: $smart_sizing, multimon: $multimon, monitor_mode: $monitor_mode, monitors: $monitors}')" )
+            '{name: $name, host: $host, user: $user, pass: $pass, domain: $domain, client: $client, fullscreen: $fullscreen, audio: $audio, clipboard: $clipboard, drive: $drive, usb: $usb, webcam: $webcam, smart_sizing: $smart_sizing, multimon: $multimon, monitor_mode: $monitor_mode, monitors: $monitors, rdp_size: $rdp_size, rdp_fit: $rdp_fit}')" )
     done
 
     local profiles_json="[]"
@@ -788,6 +796,8 @@ run_quickshell_selector() {
             QS_FULLSCREEN=$(jq -r 'if .fullscreen == false then 0 else 1 end' "${result_file}" 2>/dev/null || echo 1)
             QS_EXTRA_ARGS=$(jq -r '.extra_args // ""' "${result_file}" 2>/dev/null || true)
             QS_SMART_SIZING=$(jq -r 'if .smart_sizing == true then 1 else 0 end' "${result_file}" 2>/dev/null || echo 0)
+            QS_RDP_SIZE=$(jq -r '.rdp_size // ""' "${result_file}" 2>/dev/null || true)
+            QS_RDP_FIT=$(jq -r '.rdp_fit // ""' "${result_file}" 2>/dev/null || true)
             QS_MULTIMON=$(jq -r 'if .multimon == true then 1 else 0 end' "${result_file}" 2>/dev/null || echo 0)
             rm -f "${result_file}" "${data_file}" 2>/dev/null || true
             return 0
@@ -884,6 +894,33 @@ if [ -n "${QS_PROFILE:-}" ]; then
     [ -n "${QS_CLIENT:-}" ] && CLIENT="$QS_CLIENT" && _client_override="$QS_CLIENT" && set_profile_key "$ENV_FILE" "CLIENT" "$QS_CLIENT"
     [ -n "${QS_FULLSCREEN:-}" ] && FULLSCREEN="$QS_FULLSCREEN" && set_profile_key "$ENV_FILE" "FULLSCREEN" "$QS_FULLSCREEN"
     [ -n "${QS_SMART_SIZING:-}" ] && SMART_SIZING="$QS_SMART_SIZING" && set_profile_key "$ENV_FILE" "SMART_SIZING" "$QS_SMART_SIZING"
+    # T11-B1 (S10): fixed resolution + fit from the RESOLUCIONES controls. The
+    # UI always sends both keys, so a non-empty rdp_fit means "settings
+    # present" (an old result without them leaves the profile untouched). The
+    # values come from the UI and set_profile_key WRITES the profile file, so
+    # they are validated first with the same rules the engine applies on
+    # read: the fit is restricted to bands|stretch, the size goes through
+    # parse_rdp_size. An EMPTY size means "dynamic" and clears the key, so a
+    # once-chosen fixed size can always be undone. (No log_event here: the
+    # log file is not set up yet at this point of the start-up.)
+    if [ -n "${QS_RDP_FIT:-}" ]; then
+        case "$QS_RDP_FIT" in
+            bands|stretch)
+                RDP_FIT="$QS_RDP_FIT"
+                set_profile_key "$ENV_FILE" "RDP_FIT" "$QS_RDP_FIT"
+                ;;
+        esac
+        if _qs_wh=$(parse_rdp_size "$QS_RDP_SIZE"); then
+            RDP_SIZE="${_qs_wh// /x}"
+            set_profile_key "$ENV_FILE" "RDP_SIZE" "$RDP_SIZE"
+        elif [ -z "${QS_RDP_SIZE:-}" ]; then
+            RDP_SIZE=""
+            set_profile_key "$ENV_FILE" "RDP_SIZE" ""
+        else
+            echo "rdp-connect: rdp_size inválido del selector ('${QS_RDP_SIZE}'); se ignora." >&2
+        fi
+        unset _qs_wh
+    fi
     if [ -n "$QS_MONITORS" ]; then
         # T10 (L11): the selection is made on LIVE monitors, but output
         # NAMES (DP-2, DP-5...) go stale when the compositor re-enumerates

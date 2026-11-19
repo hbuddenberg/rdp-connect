@@ -470,3 +470,137 @@ _dispositivos_block() {
     # map is built only from resolved ids
     grep -qF 'if (id !== "") sel[id] = true;' "$QML" || fail "resolver output not filtered"
 }
+
+# ============================================================================
+# T11-B1 (monitor-layout-menu S10): engine side of the RESOLUCIONES controls
+# ============================================================================
+# The selector now carries a per-profile fixed-resolution setting:
+#   data file  -> each profile object gains rdp_size / rdp_fit (from the
+#                 profile's RDP_SIZE / RDP_FIT keys)
+#   result     -> rdp_size ("WxH" or "" = dynamic) and rdp_fit (bands|stretch)
+#   engine     -> persists them into the profile file. The values come from
+#                 the UI, so they are VALIDATED with the same rules the parser
+#                 side uses BEFORE set_profile_key writes anything.
+
+@test "engine_profile_json_for_the_selector_carries_rdp_size_and_rdp_fit" {
+  [ -f "$ENGINE" ] || fail "engine/rdp-connect missing"
+  grep -qF "grep -m1 '^RDP_SIZE='" "$ENGINE" || fail "RDP_SIZE is not read from the profile for the selector"
+  grep -qF "grep -m1 '^RDP_FIT='" "$ENGINE" || fail "RDP_FIT is not read from the profile for the selector"
+  grep -qF 'rdp_size: $rdp_size, rdp_fit: $rdp_fit' "$ENGINE" \
+    || fail "the profile object sent to the QML does not expose rdp_size / rdp_fit"
+}
+
+@test "engine_reads_rdp_size_and_rdp_fit_from_the_result_json" {
+  grep -qF 'QS_RDP_SIZE=""' "$ENGINE" || fail "QS_RDP_SIZE empty init missing"
+  grep -qF 'QS_RDP_FIT=""' "$ENGINE" || fail "QS_RDP_FIT empty init missing"
+  grep -F 'QS_RDP_SIZE=$(jq' "$ENGINE" | grep -qF '.rdp_size' || fail "QS_RDP_SIZE is not read from .rdp_size"
+  grep -F 'QS_RDP_FIT=$(jq' "$ENGINE" | grep -qF '.rdp_fit' || fail "QS_RDP_FIT is not read from .rdp_fit"
+}
+
+@test "engine_persists_rdp_size_and_rdp_fit_only_after_validating_them" {
+  local qs_block n_valid n_set_size
+  qs_block=$(awk '/^if \[ -n "\$\{QS_PROFILE:-\}" \]; then$/,/^fi$/' "$ENGINE")
+  [ -n "$qs_block" ] || fail "QS result application block not found"
+  # the size is validated by the lib parser BEFORE it can be written
+  grep -qF 'parse_rdp_size "$QS_RDP_SIZE"' <<< "$qs_block" || fail "QS_RDP_SIZE is not validated with parse_rdp_size"
+  n_valid=$(grep -nF 'parse_rdp_size "$QS_RDP_SIZE"' <<< "$qs_block" | head -1 | cut -d: -f1)
+  n_set_size=$(grep -nF 'set_profile_key "$ENV_FILE" "RDP_SIZE"' <<< "$qs_block" | head -1 | cut -d: -f1)
+  [ -n "$n_valid" ] && [ -n "$n_set_size" ] && [ "$n_valid" -lt "$n_set_size" ] \
+    || fail "RDP_SIZE must be validated before it is persisted (valid=$n_valid set=$n_set_size)"
+  # the fit is restricted to the two known values
+  grep -qF 'bands|stretch' <<< "$qs_block" || fail "QS_RDP_FIT is not restricted to bands|stretch"
+  grep -qF 'set_profile_key "$ENV_FILE" "RDP_FIT"' <<< "$qs_block" || fail "RDP_FIT is not persisted"
+}
+
+@test "engine_clears_rdp_size_when_the_ui_asks_for_dynamic" {
+  # An EMPTY rdp_size in the result means "dynamic": the key must be cleared
+  # in the profile (otherwise a once-chosen fixed size could never be undone).
+  local qs_block
+  qs_block=$(awk '/^if \[ -n "\$\{QS_PROFILE:-\}" \]; then$/,/^fi$/' "$ENGINE")
+  grep -qF 'set_profile_key "$ENV_FILE" "RDP_SIZE" ""' <<< "$qs_block" \
+    || fail "an empty rdp_size does not clear RDP_SIZE in the profile"
+}
+
+# ---- behavioral: run the engine's OWN persistence block --------------------
+# The block is extracted from engine/rdp-connect (never copied) and sourced
+# against a throw-away profile, so the test exercises the real text.
+
+_run_qs_rdp_block() {
+  # usage: _run_qs_rdp_block <QS_RDP_SIZE> <QS_RDP_FIT> ; leaves the profile in $PROFILE_FILE
+  local size="$1" fit="$2" blk="${BATS_TEST_TMPDIR}/qs-rdp-block.sh"
+  PROFILE_FILE="${BATS_TEST_TMPDIR}/profile.env"
+  printf 'HOST="h"\nRDP_SIZE="1920x1080"\nRDP_FIT="bands"\nSMART_SIZING="1"\n' > "$PROFILE_FILE"
+  awk '/^    if \[ -n "\$\{QS_RDP_FIT:-\}" \]; then$/,/^    fi$/' "$ENGINE" > "$blk"
+  [ -s "$blk" ] || { echo "engine QS_RDP block not found"; return 1; }
+  run --separate-stderr bash -c 'set -euo pipefail
+    source "$1"
+    ENV_FILE="$2"; QS_RDP_SIZE="$3"; QS_RDP_FIT="$4"
+    RDP_SIZE=""; RDP_FIT=""
+    source "$5"
+    printf "%s|%s\n" "$RDP_SIZE" "$RDP_FIT"' _ "${LIB_FILE}" "$PROFILE_FILE" "$size" "$fit" "$blk"
+}
+
+@test "qs_rdp_block_persists_a_valid_size_and_fit" {
+  _run_qs_rdp_block "5760x1080" "stretch"
+  [ "$status" -eq 0 ]
+  [ "$output" = "5760x1080|stretch" ]
+  grep -qx 'RDP_SIZE="5760x1080"' "$PROFILE_FILE"
+  grep -qx 'RDP_FIT="stretch"' "$PROFILE_FILE"
+  # unrelated keys are left alone
+  grep -qx 'SMART_SIZING="1"' "$PROFILE_FILE"
+}
+
+@test "qs_rdp_block_clears_the_size_when_the_ui_asks_for_dynamic" {
+  _run_qs_rdp_block "" "bands"
+  [ "$status" -eq 0 ]
+  [ "$output" = "|bands" ]
+  grep -qx 'RDP_SIZE=""' "$PROFILE_FILE"
+}
+
+@test "qs_rdp_block_normalizes_leading_zeros_to_plain_decimals" {
+  _run_qs_rdp_block "01920x01080" "bands"
+  [ "$status" -eq 0 ]
+  [ "$output" = "1920x1080|bands" ]
+  grep -qx 'RDP_SIZE="1920x1080"' "$PROFILE_FILE"
+}
+
+@test "qs_rdp_block_refuses_an_injection_attempt_and_writes_nothing" {
+  # The size comes from the UI result JSON; a crafted value must never reach
+  # the profile file (it would be parsed as extra keys / shell by later runs).
+  local evil='1920x1080"
+FOO="bar'
+  _run_qs_rdp_block "$evil" "bands"
+  [ "$status" -eq 0 ]
+  # the previous value is kept, nothing extra was appended
+  grep -qx 'RDP_SIZE="1920x1080"' "$PROFILE_FILE"
+  ! grep -q 'FOO' "$PROFILE_FILE"
+  [ "$(grep -c '^RDP_SIZE=' "$PROFILE_FILE")" = "1" ]
+  # and the refusal is visible on stderr
+  [[ "$stderr" == *"rdp_size inválido"* ]]
+}
+
+@test "qs_rdp_block_refuses_garbage_and_oversized_values" {
+  local bad
+  for bad in "abc" "0x0" "1920x" "99999999999999999999x1" '$(touch /tmp/pwn)' '1920x1080; id'; do
+    _run_qs_rdp_block "$bad" "bands"
+    [ "$status" -eq 0 ] || { echo "block aborted on [$bad]"; return 1; }
+    grep -qx 'RDP_SIZE="1920x1080"' "$PROFILE_FILE" || { echo "profile changed for [$bad]"; return 1; }
+  done
+}
+
+@test "qs_rdp_block_restricts_the_fit_to_bands_or_stretch" {
+  _run_qs_rdp_block "1920x1080" 'evil"; x="'
+  [ "$status" -eq 0 ]
+  # unknown fit is NOT written; the profile keeps its previous value
+  grep -qx 'RDP_FIT="bands"' "$PROFILE_FILE"
+  ! grep -q 'evil' "$PROFILE_FILE"
+}
+
+@test "qs_rdp_block_does_nothing_when_the_result_carries_no_settings" {
+  # An old selector result (no rdp_fit) must leave the profile untouched even
+  # if a size were present — an empty fit means "settings absent".
+  _run_qs_rdp_block "5760x1080" ""
+  [ "$status" -eq 0 ]
+  grep -qx 'RDP_SIZE="1920x1080"' "$PROFILE_FILE"
+  grep -qx 'RDP_FIT="bands"' "$PROFILE_FILE"
+}

@@ -310,7 +310,11 @@ _dispositivos_block() {
     grep -qF 'ComboBox' <<< "$block" || fail "size picker (ComboBox) missing from RESOLUCIONES"
     grep -qF 'root.rdpSizePresets' <<< "$block" \
         || fail "picker presets are not built from the union of all outputs' modes"
-    if grep -qF 'Repeater' <<< "$block"; then
+    # T11-B2: the section now also holds two small chip rows (mode, fit) built
+    # with Repeater over STATIC two-item lists. What L10 forbids is per-OUTPUT
+    # grouping, so this pin forbids a Repeater DRIVEN BY the monitors or the
+    # per-output modes (the original intent), not Repeater as such.
+    if grep -A3 'Repeater' <<< "$block" | grep -qE 'model: *root\.(monitors|outputModes)'; then
         fail "per-output grouping must be removed (L10: single session-wide picker)"
     fi
     grep -qF 'root.setRdpSize' <<< "$block" \
@@ -603,4 +607,75 @@ FOO="bar'
   [ "$status" -eq 0 ]
   grep -qx 'RDP_SIZE="1920x1080"' "$PROFILE_FILE"
   grep -qx 'RDP_FIT="bands"' "$PROFILE_FILE"
+}
+
+# ============================================================================
+# T11-B2 (monitor-layout-menu S10): RESOLUCIONES controls in the QML
+# ============================================================================
+# No QML execution harness exists, so these are STRUCTURAL pins (+ the clean
+# quickshell load and the user's real clicks). The behavior behind them — what
+# the engine does with rdp_size / rdp_fit — is covered by the behavioral tests
+# above (qs_rdp_block_*).
+
+@test "qml_has_the_rdp_resolution_state_with_safe_defaults" {
+  [ -f "$QML" ] || fail "ui/shell.qml missing"
+  grep -qF 'property string optRdpMode: "dynamic"' "$QML" || fail "optRdpMode (default dynamic) missing"
+  grep -qF 'property string optRdpSize: ""' "$QML" || fail "optRdpSize (default empty) missing"
+  grep -qF 'property string optRdpFit: "bands"' "$QML" || fail "optRdpFit (default bands) missing"
+}
+
+@test "qml_validates_a_typed_resolution_before_it_can_be_sent" {
+  # The size can be typed free-hand, so it is validated in the QML too (the
+  # engine validates again — defense in depth): WxH, both sides 1..32766.
+  grep -qF 'function rdpSizeValid(' "$QML" || fail "rdpSizeValid missing"
+  local fn
+  fn=$(awk '/function rdpSizeValid\(/,/^    }$/' "$QML")
+  grep -qF '32766' <<< "$fn" || fail "rdpSizeValid does not bound the sides to 32766"
+  grep -qE '\^\[0-9\]\{1,5\}x\[0-9\]\{1,5\}\$' <<< "$fn" || fail "rdpSizeValid does not anchor a strict WxH regex"
+}
+
+@test "qml_selectprofile_seeds_the_rdp_controls_from_the_profile" {
+  local fn
+  fn=$(awk '/function selectProfile\(/,/^    }$/' "$QML")
+  [ -n "$fn" ] || fail "selectProfile not found"
+  grep -qF 'p.rdp_size' <<< "$fn" || fail "selectProfile does not read p.rdp_size"
+  grep -qF 'p.rdp_fit' <<< "$fn" || fail "selectProfile does not read p.rdp_fit"
+  grep -qF 'root.optRdpMode' <<< "$fn" || fail "selectProfile does not seed the mode"
+  # an invalid stored size must never seed a fixed mode
+  grep -qF 'root.rdpSizeValid(' <<< "$fn" || fail "the stored size is not validated before seeding"
+}
+
+@test "qml_result_json_carries_rdp_size_and_rdp_fit" {
+  local fn
+  fn=$(awk '/function doConnect\(/,/^    }$/' "$QML")
+  [ -n "$fn" ] || fail "doConnect not found"
+  grep -qF 'rdp_size:' <<< "$fn" || fail "result JSON lacks rdp_size"
+  grep -qF 'rdp_fit: root.optRdpFit' <<< "$fn" || fail "result JSON lacks rdp_fit"
+  # dynamic (or an invalid typed size) sends the EMPTY string = clear the key
+  grep -qF 'root.optRdpMode === "fixed" && root.rdpSizeValid(root.optRdpSize)' <<< "$fn" \
+    || fail "rdp_size is not gated on fixed mode + a valid size"
+}
+
+@test "qml_resoluciones_exposes_mode_resolution_and_fit_controls" {
+  local blk
+  blk=$(awk '/BEGIN RESOLUCIONES SECTION/,/END RESOLUCIONES SECTION/' "$QML")
+  [ -n "$blk" ] || fail "RESOLUCIONES section not found"
+  # mode: dynamic vs fixed (scaled)
+  grep -qF 'root.optRdpMode = "dynamic"' <<< "$blk" || fail "dynamic mode control missing"
+  grep -qF 'root.optRdpMode = "fixed"' <<< "$blk" || fail "fixed mode control missing"
+  # the resolution input only matters in fixed mode
+  grep -qF 'visible: root.optRdpMode === "fixed"' <<< "$blk" || fail "resolution/fit controls are not gated on fixed mode"
+  grep -qF 'root.optRdpSize' <<< "$blk" || fail "the resolution is not bound to optRdpSize"
+  # fit: bands vs stretch
+  grep -qF 'root.optRdpFit = "bands"' <<< "$blk" || fail "bands control missing"
+  grep -qF 'root.optRdpFit = "stretch"' <<< "$blk" || fail "stretch control missing"
+}
+
+@test "qml_resoluciones_offers_the_combined_canvas_for_two_or_more_screens" {
+  # one-full-monitor: with 2+ selected screens the combined canvas (sum of
+  # widths x max height of the SELECTED live monitors) is offered as a preset.
+  grep -qF 'function combinedCanvas()' "$QML" || fail "combinedCanvas missing"
+  local fn
+  fn=$(awk '/function combinedCanvas\(/,/^    }$/' "$QML")
+  grep -qF 'root.liveCheckedIds()' <<< "$fn" || fail "the combined canvas is not derived from the SELECTED live monitors"
 }

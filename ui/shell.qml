@@ -62,6 +62,14 @@ PanelWindow {
     property string optClient: "x11"
     property bool optFullscreen: true
     property string optExtraArgs: ""
+    // T11-B2 (S10): launch-time resolution. "dynamic" = the remote desktop
+    // follows the window (today's behavior, RDP_SIZE empty); "fixed" = a fixed
+    // remote resolution scaled to ONE window (RDP_SIZE=WxH), fitted either
+    // with "bands" (keeps the remote aspect ratio, centered) or "stretch"
+    // (fills the screen). Persisted per profile by the engine.
+    property string optRdpMode: "dynamic"
+    property string optRdpSize: ""
+    property string optRdpFit: "bands"
 
     // S9 output-mode state: per-output backend modes (the picker preset
     // data + the map resolution labels) + the visible inline warning for
@@ -143,6 +151,13 @@ PanelWindow {
         var selCount = 0;
         for (var rk in resolvedSel) { if (resolvedSel[rk]) selCount++; }
         root.optMultimon = (selCount > 1);
+
+        // T11-B2: seed the resolution controls from the profile. A stored size
+        // that does not validate NEVER seeds the fixed mode.
+        var pSize = (p.rdp_size !== undefined && root.rdpSizeValid(p.rdp_size)) ? String(p.rdp_size).trim() : "";
+        root.optRdpMode = (pSize !== "") ? "fixed" : "dynamic";
+        root.optRdpSize = pSize;
+        root.optRdpFit = (p.rdp_fit === "stretch") ? "stretch" : "bands";
     }
 
     // T10-A (L11): resolve ONE stored monitor token against the live
@@ -199,6 +214,52 @@ PanelWindow {
         var mons = root.monitors || [];
         for (var i = 0; i < mons.length; i++) {
             if (mons[i] && root.checkedMonitors[mons[i].id]) out.push(String(mons[i].id));
+        }
+        return out;
+    }
+
+    // T11-B2: a typed/stored resolution is "WxH", both sides 1..32766 (the RDP
+    // desktop limit). The engine validates again (defense in depth) — this
+    // check only decides what the UI may SEND and whether it shows the error.
+    function rdpSizeValid(txt) {
+        var t = String(txt === undefined || txt === null ? "" : txt).trim();
+        if (!/^[0-9]{1,5}x[0-9]{1,5}$/.test(t)) return false;
+        var parts = t.split("x");
+        var w = parseInt(parts[0], 10);
+        var h = parseInt(parts[1], 10);
+        return w > 0 && h > 0 && w <= 32766 && h <= 32766;
+    }
+
+    // T11-B2: "one full monitor" — with 2+ SELECTED live screens the combined
+    // canvas is the sum of their widths x the tallest height (same math the
+    // engine uses for the span canvas). "" when fewer than 2 are selected.
+    function combinedCanvas() {
+        var ids = root.liveCheckedIds();
+        var mons = root.monitors || [];
+        var sumW = 0, maxH = 0, n = 0;
+        for (var i = 0; i < mons.length; i++) {
+            var m = mons[i];
+            if (!m || ids.indexOf(String(m.id)) < 0) continue;
+            if (typeof m.w !== "number" || typeof m.h !== "number" || m.w <= 0 || m.h <= 0) continue;
+            sumW += m.w;
+            if (m.h > maxH) maxH = m.h;
+            n++;
+        }
+        return n >= 2 ? (sumW + "x" + maxH) : "";
+    }
+
+    // T11-B2: presets for the fixed resolution = the combined canvas (when
+    // 2+ screens are selected) followed by the deduped monitor modes. The
+    // caller passes root.outputModes / root.checkedMonitors inline so the
+    // binding re-evaluates when either changes.
+    function fixedPresets(modesObj, checked) {
+        var out = [];
+        var seen = {};
+        var c = root.combinedCanvas();
+        if (c !== "") { out.push(c); seen[c] = true; }
+        var base = root.rdpSizePresets(modesObj);
+        for (var i = 0; i < base.length; i++) {
+            if (!seen[base[i]]) { seen[base[i]] = true; out.push(base[i]); }
         }
         return out;
     }
@@ -278,6 +339,10 @@ PanelWindow {
             webcam: root.optWebcam,
             smart_sizing: root.optSmartSizing,
             multimon: root.optMultimon,
+            // T11-B2: "" means dynamic (the engine clears RDP_SIZE); a fixed
+            // size is sent only when it validates.
+            rdp_size: (root.optRdpMode === "fixed" && root.rdpSizeValid(root.optRdpSize)) ? root.optRdpSize.trim() : "",
+            rdp_fit: root.optRdpFit,
             extra_args: root.optExtraArgs
         };
 
@@ -1042,6 +1107,168 @@ PanelWindow {
                         visible: root.monitors.length > 0
                         title: "RESOLUCIONES"
                         summary: "RESOLUCIÓN DE LA SESIÓN RDP"
+
+                        // T11-B2 (S10): LAUNCH-TIME resolution, persisted per
+                        // profile by the engine. Dynamic = the remote desktop
+                        // follows the window. Fixed = the full remote
+                        // resolution scaled to ONE window; under niri one
+                        // window cannot cross monitors, so with 2+ screens
+                        // the combined canvas is shown in ONE window on the
+                        // largest selected screen. The client has no
+                        // letterbox/stretch flag: bands/stretch is realized
+                        // by the engine through the window geometry.
+                        Text {
+                            text: "AL CONECTAR · " + (root.optRdpMode === "fixed"
+                                  ? ("FIJA " + (root.optRdpSize || "?") + " (" + (root.optRdpFit === "stretch" ? "estirar" : "bandas") + ")")
+                                  : "DINÁMICA")
+                            font.pixelSize: 10
+                            font.bold: true
+                            color: root.colMuted
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            Repeater {
+                                model: [
+                                    { id: "dynamic", label: "Dinámico (sigue la ventana)" },
+                                    { id: "fixed", label: "Fijo (escalado a la ventana)" }
+                                ]
+                                delegate: Rectangle {
+                                    id: rdpModeChip
+                                    Layout.fillWidth: true
+                                    height: 32
+                                    radius: 4
+                                    property bool isSelected: root.optRdpMode === modelData.id
+                                    color: isSelected ? root.colAccent : root.colCard
+                                    border.color: isSelected ? root.colAccent : root.colBorder
+                                    border.width: 1
+
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: modelData.label
+                                        font.pixelSize: 11
+                                        font.bold: rdpModeChip.isSelected
+                                        color: rdpModeChip.isSelected ? "#000000" : root.colFg
+                                    }
+
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            if (modelData.id === "fixed") {
+                                                root.optRdpMode = "fixed";
+                                            } else {
+                                                root.optRdpMode = "dynamic";
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            visible: root.optRdpMode === "fixed"
+                            spacing: 8
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+
+                                TextField {
+                                    id: rdpSizeField
+                                    Layout.fillWidth: true
+                                    text: root.optRdpSize
+                                    placeholderText: "ancho x alto (ej: 5760x1080)"
+                                    font.pixelSize: 11
+                                    selectByMouse: true
+                                    onTextEdited: root.optRdpSize = text
+                                }
+
+                                ComboBox {
+                                    id: rdpPresetCombo
+                                    Layout.preferredWidth: 150
+                                    model: root.fixedPresets(root.outputModes, root.checkedMonitors)
+                                    enabled: rdpPresetCombo.model && rdpPresetCombo.model.length > 0
+                                    displayText: "Presets"
+                                    font.pixelSize: 10
+                                    onActivated: {
+                                        if (rdpPresetCombo.model && currentIndex >= 0) {
+                                            root.optRdpSize = String(rdpPresetCombo.model[currentIndex] || currentText);
+                                        }
+                                    }
+                                }
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                visible: root.optRdpSize !== "" && !root.rdpSizeValid(root.optRdpSize)
+                                text: "Formato inválido: usá ancho x alto (por ejemplo 1920x1080, máximo 32766). Si queda así se conecta en modo dinámico."
+                                color: "#f38ba8"
+                                font.pixelSize: 10
+                                wrapMode: Text.WordWrap
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                visible: root.optRdpSize === ""
+                                text: "Sin resolución escrita: se conecta en modo dinámico."
+                                color: root.colMuted
+                                font.pixelSize: 10
+                                wrapMode: Text.WordWrap
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+
+                                Repeater {
+                                    model: [
+                                        { id: "bands", label: "Bandas (mantiene la proporción)" },
+                                        { id: "stretch", label: "Estirar (llena la pantalla)" }
+                                    ]
+                                    delegate: Rectangle {
+                                        id: rdpFitChip
+                                        Layout.fillWidth: true
+                                        height: 32
+                                        radius: 4
+                                        property bool isSelected: root.optRdpFit === modelData.id
+                                        color: isSelected ? root.colAccent : root.colCard
+                                        border.color: isSelected ? root.colAccent : root.colBorder
+                                        border.width: 1
+
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: modelData.label
+                                            font.pixelSize: 11
+                                            font.bold: rdpFitChip.isSelected
+                                            color: rdpFitChip.isSelected ? "#000000" : root.colFg
+                                        }
+
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: {
+                                                if (modelData.id === "stretch") {
+                                                    root.optRdpFit = "stretch";
+                                                } else {
+                                                    root.optRdpFit = "bands";
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: "SESIÓN EN CURSO"
+                            font.pixelSize: 10
+                            font.bold: true
+                            color: root.colMuted
+                        }
 
                         ComboBox {
                             id: sizeCombo

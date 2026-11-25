@@ -5,7 +5,7 @@
 # ─────────────────────────────────────────────────────────
 set -euo pipefail
 
-readonly RDP_VERSION="2.0.0"
+readonly RDP_VERSION="2.1.0"
 readonly APP_NAME="RDP Connect"
 
 # ── Catppuccin Mocha Colors (truecolor ANSI) ─────────────

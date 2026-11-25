@@ -112,7 +112,7 @@ C_TITLE="" C_CMD="" C_FLAG="" C_KEY="" C_DIM="" C_BOLD="" C_R=""
 [ -n "$LIB_FILE" ] && source "$LIB_FILE" && setup_colors
 
 if [ "${1:-}" == "--version" ] || [ "${1:-}" == "-V" ]; then
-    echo "rdp-connect v2.0.1"
+    echo "rdp-connect v2.1.0"
     exit 0
 fi
 

@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.1.0] — 2026-11-25
+
+### Added
+
+- **Single-Mode Smart-Sizing Native Anchor (`apply_smart_sizing_anchor`)**: Anchors `/size:<WxH>` to the target monitor's native physical resolution when `SMART_SIZING=1` and `RDP_SIZE` is empty in single mode, preventing FreeRDP 3 from dropping to the default 1024x768 stretched canvas.
+- **View-Only Mode & Live Input Shield (`Mod+F12`)**: Full observation mode without remote mouse or keyboard control. Includes an interactive Quickshell layer-shell overlay (`ui/shield.qml`) that dynamically tracks window layout, margins, gaps, resizing, and floating positions across Niri and Hyprland with zero gaps and zero pixel exposure.
+- **View-Only Selector Switch (`ui/shell.qml`)**: Added `"Solo Ver (Modo Observador)"` toggle in the Quickshell connection modal under hardware devices to launch sessions directly in view-only mode.
+- **Host Super / Mod Key Dropping**: Configured `/kbd:remap:0x15b=0x0,remap:0x15c=0x0` and `-grab-keyboard` so host compositor shortcuts (`Mod+...`) never trigger the remote Windows Start Menu or lock the remote workstation.
+
+### Fixed
+
+- **Webcam Redirection Pipeline Abort**: Fixed silent engine crash under `set -euo pipefail` in `build_webcam_flags` when `WEBCAM_REDIRECT=1` is set on a profile but no USB webcam is connected.
+- **View-Only Layer-Shell Window Geometry Snapping**: Fixed layer-shell margin calculations and exclusion mode (`WlrLayershell.exclusionMode: ExclusionMode.Ignore`) so the input shield wraps exactly around the RDP window with pixel precision across fullscreen, column tiling with gaps, and floating modes.
+- **Shortcuts Inhibitor Collision**: Replaced `+grab-keyboard` with `-grab-keyboard` to prevent FreeRDP from capturing host compositor shortcuts or dropping modifier release events (`KeyUp`) upon focus change.
+
 ## [2.0.1] — 2026-08-30
 
 ### Fixed

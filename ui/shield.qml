@@ -105,16 +105,30 @@ ShellRoot {
                             x = Math.round(l.tile_pos_in_workspace_view[0]) + offX;
                             y = Math.round(l.tile_pos_in_workspace_view[1]) + offY;
                         } else if (l.tile_size) {
-                            // Tiled column mode: account for Niri margins and top bar
-                            var tileW2 = Math.round(l.tile_size[0]);
-                            var tileH2 = Math.round(l.tile_size[1]);
-                            var marginX = Math.floor((outW - tileW2) / 2);
-                            var bar = 26; // top bar zone
-                            var remY = outH - tileH2 - bar;
-                            var gapY = remY > 0 ? Math.floor(remY / 2) : 0;
+                            // Tiled column mode in Niri (scrolling layout):
+                            // Respects Niri layout: center-focused-column "never", gaps 16, top bar 26
+                            var gaps = 16;
+                            var bar = 26;
+                            var colIdx = (l.pos_in_scrolling_layout && l.pos_in_scrolling_layout[0]) ? l.pos_in_scrolling_layout[0] : 1;
+                            var colX = gaps;
 
-                            x = marginX + offX;
-                            y = bar + gapY + offY;
+                            if (colIdx > 1) {
+                                for (var c = 1; c < colIdx; c++) {
+                                    var prevTileW = 0;
+                                    for (var k = 0; k < wins.length; k++) {
+                                        if (wins[k].workspace_id === targetWin.workspace_id &&
+                                            wins[k].layout && wins[k].layout.pos_in_scrolling_layout &&
+                                            wins[k].layout.pos_in_scrolling_layout[0] === c &&
+                                            wins[k].layout.tile_size) {
+                                            prevTileW = Math.max(prevTileW, Math.round(wins[k].layout.tile_size[0]));
+                                        }
+                                    }
+                                    colX += prevTileW + gaps;
+                                }
+                            }
+
+                            x = colX + offX;
+                            y = bar + gaps + offY;
                         }
 
                         root.winX = Math.max(0, x);

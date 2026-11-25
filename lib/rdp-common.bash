@@ -56,6 +56,8 @@ declare -gA _PROFILE_KEYS=(
   [SMART_SIZING]=1
   [RDP_SIZE]=1
   [RDP_FIT]=1
+  [VIEW_ONLY]=1
+  [IGNORE_SUPER]=1
 )
 
 # ---------------------------------------------------------------------------
@@ -417,6 +419,105 @@ build_mon_flags() {
 }
 
 # ---------------------------------------------------------------------------
+# apply_smart_sizing_anchor — single-mode smart-sizing canvas anchor
+# ---------------------------------------------------------------------------
+# apply_smart_sizing_anchor <mode> <canonical_monitors_json> [target_token]
+#
+# FreeRDP 3 (SDL and X11 clients) skips its "update size to monitor" step
+# while SmartSizing is on and the launch carries no /size: — the session
+# stays at the client's default 1024x768 stretched to the fullscreen window.
+# In single mode with smart-sizing active and no explicit canvas
+# (MONITOR_<id> cap, niri RDP_SIZE), this anchors /size:<WxH> to the TARGET
+# monitor's NATIVE PHYSICAL resolution: logical w/h multiplied by the
+# monitor's scale. Multiplication only — the physical->logical /scale
+# conversion lives ONLY in _monitors_hypr (spec compositor-backends,
+# guarded by niri-api.bats::scale_conversion_only_in_hypr_adapter).
+#
+# Globals read:  MON_FLAGS, EXTRA_FLAGS (engine-populated arrays)
+# Globals set:   MON_FLAGS (success: "/size:<WxH>" prepended, rest kept in
+#                order) or EXTRA_FLAGS (degrade: every /smart-sizing element
+#                removed, others kept in order)
+#
+# No-op (rc 0, arrays untouched, nothing logged) unless ALL hold:
+#   mode == "single"
+#   EXTRA_FLAGS has an element matching ^/smart-sizing(:|$)
+#   MON_FLAGS has no element matching ^/size:
+#
+# Target selection over the canonical model
+# ([{id,desc,x,y,w,h,scale,ws_ref}], LOGICAL px) — same precedence as the
+# engine's single-mode lookup: (.id|tostring)==token, then .desc==token,
+# then case-insensitive desc substring; token empty or unmatched -> .[0]
+# (the monitor compute_dpi_flags reads its scale from).
+#
+# Degrade (empty/invalid JSON, no usable w/h, unparsable answer): one WARN
+# (smart-sizing omitted, +dynamic-resolution kept), /smart-sizing removed
+# from EXTRA_FLAGS, MON_FLAGS untouched, rc 0. Safe under set -euo pipefail
+# — never aborts the launch.
+#
+# Behavioral coverage: tests/smart-sizing-anchor.bats (anchor + degrade +
+# preservation + engine wiring structural test).
+apply_smart_sizing_anchor() {
+  local mode="$1" mon_json="$2" token="${3:-}" f row
+  [ "$mode" = "single" ] || return 0
+  # Guard: smart-sizing must be active and no /size: anchor may exist yet
+  # (an explicit MONITOR_<id> cap or the niri RDP_SIZE branch already won).
+  local has_ss=0 has_size=0
+  for f in "${EXTRA_FLAGS[@]}"; do
+    if [[ "$f" =~ ^/smart-sizing(:|$) ]]; then has_ss=1; fi
+  done
+  if [ "$has_ss" = "0" ]; then return 0; fi
+  for f in "${MON_FLAGS[@]}"; do
+    if [[ "$f" =~ ^/size: ]]; then has_size=1; fi
+  done
+  if [ "$has_size" = "1" ]; then return 0; fi
+  # One jq pass: resolve the target row (id -> desc -> desc substring, then
+  # .[0]) and compute the native WxH. Scale null/non-numeric/<=0 -> 1;
+  # multiply only (never divide by .scale — see the structural guard).
+  row=$(printf '%s' "$mon_json" | jq -r --arg token "$token" '
+    . as $mons
+    | (if $token == "" then null
+       else ([ $mons[] | select((.id | tostring) == $token) ][0]
+          // [ $mons[] | select(((.desc // "") == $token)) ][0]
+          // [ $mons[] | select(((.desc // "") | ascii_downcase)
+                               | contains($token | ascii_downcase)) ][0])
+       end) // ($mons[0] // null)
+    | if . == null then "no_anchor"
+      else (try (.scale | tonumber) catch null) as $s
+        | (if ($s == null) or ($s <= 0) then 1 else $s end) as $s
+        | if (((.w // null) | type) == "number")
+             and (((.h // null) | type) == "number")
+             and (.w > 0) and (.h > 0)
+          # ONE "WxH<TAB>id" line — WxH must travel as a single field so the
+          # bash-side tab split yields size and id (not W and H).
+          then "\(((.w * $s) | round))x\(((.h * $s) | round))\t\((.id | tostring))"
+          else "no_anchor"
+          end
+      end' 2>/dev/null) || row=""
+  # Validate the jq answer; anything unusable lands in the degrade branch.
+  local size="" target_id=""
+  if [ -n "$row" ] && [ "$row" != "no_anchor" ]; then
+    IFS=$'\t' read -r size target_id <<< "$row"
+  fi
+  if ! [[ "$size" =~ ^[0-9]+x[0-9]+$ ]] || [ -z "$target_id" ]; then
+    log_event "WARN" "Smart sizing sin canvas: no hay monitor con resolución conocida; se omite /smart-sizing y se mantiene +dynamic-resolution."
+    local -a kept=()
+    for f in "${EXTRA_FLAGS[@]}"; do
+      if ! [[ "$f" =~ ^/smart-sizing(:|$) ]]; then kept+=("$f"); fi
+    done
+    # shellcheck disable=SC2034  # EXTRA_FLAGS consumed by engine/rdp-connect (sourced lib pattern)
+    EXTRA_FLAGS=("${kept[@]}")
+    return 0
+  fi
+  # Success: prepend the anchor, keep the rest in order. +dynamic-resolution
+  # is NOT removed here — the engine's /smart-sizing vs +dynamic-resolution
+  # exclusion stays the single place that decides that flag set.
+  # shellcheck disable=SC2034  # MON_FLAGS consumed by engine/rdp-connect (sourced lib pattern)
+  MON_FLAGS=("/size:${size}" "${MON_FLAGS[@]}")
+  log_event "INFO" "Smart sizing sin /size: canvas anclado a la resolución nativa ${size} del monitor ${target_id}."
+  return 0
+}
+
+# ---------------------------------------------------------------------------
 # Peripheral flag builders (usb-redirect-clipboard-windowrules change)
 # ---------------------------------------------------------------------------
 # build_usb_flags / build_drive_flags / build_clipboard_flags — pure fns that
@@ -481,7 +582,7 @@ build_webcam_flags() {
   local camera_id=""
   if command -v lsusb &>/dev/null; then
     # Try to find known webcam vendors: EMEET, Logitech, Microsoft, etc.
-    camera_id=$(lsusb 2>/dev/null | grep -iE "emeet|logitech|microsoft.*camera|webcam|video" | head -1 | awk '{print $6}')
+    camera_id=$(lsusb 2>/dev/null | grep -iE "emeet|logitech|microsoft.*camera|webcam|video" | head -1 | awk '{print $6}' || true)
     if [ -n "$camera_id" ]; then
       # shellcheck disable=SC2034  # WEBCAM_FLAGS consumed by engine/rdp-connect
       WEBCAM_FLAGS=("/usb:id:$camera_id")
@@ -1187,6 +1288,21 @@ compositor_find_window() {
       ;;
     *)
       return 1
+      ;;
+  esac
+}
+
+# compositor_get_focused_window — returns class/app_id of the currently focused window
+compositor_get_focused_window() {
+  case "${COMPOSITOR:-}" in
+    niri)
+      niri msg --json focused-window 2>/dev/null | jq -r '.app_id // empty' 2>/dev/null || true
+      ;;
+    ''|hypr)
+      hyprctl activewindow -j 2>/dev/null | jq -r '.class // empty' 2>/dev/null || true
+      ;;
+    *)
+      printf ''
       ;;
   esac
 }

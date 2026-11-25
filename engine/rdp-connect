@@ -50,6 +50,8 @@ MONITORS_OVERRIDE=""            # --monitors <n>   (multi: use first N detected)
 MONITOR_ORDER_OVERRIDE=""       # --monitor-order <ids>  (multi: explicit id order)
 DYNAMIC_RESOLUTION_OVERRIDE=""  # --dynamic-resolution  (single: +dynamic-resolution)
 SMART_SIZING_OVERRIDE=""        # --smart-sizing / --no-smart-sizing
+VIEW_ONLY_OVERRIDE=""           # --view-only
+IGNORE_SUPER_OVERRIDE=""        # --ignore-super / --no-ignore-super
 _EDIT_PROFILE=""                # --edit <profile> (edit profile and exit)
 _DELETE_PROFILE=""              # --delete <profile> (delete profile and exit)
 _SAVE_PROFILE=""                # --save-profile <profile> (save/update profile and exit)
@@ -68,6 +70,9 @@ while [ $# -gt 0 ]; do
         --multi-mon|--multimon) MONITOR_MODE_OVERRIDE=multi; shift ;;
         --smart-sizing)       SMART_SIZING_OVERRIDE=1; shift ;;
         --no-smart-sizing)    SMART_SIZING_OVERRIDE=0; shift ;;
+        --view-only)          VIEW_ONLY_OVERRIDE=1; shift ;;
+        --ignore-super)       IGNORE_SUPER_OVERRIDE=1; shift ;;
+        --no-ignore-super)    IGNORE_SUPER_OVERRIDE=0; shift ;;
         --span)               MONITOR_MODE_OVERRIDE=span; shift ;;
         --dynamic-resolution) export DYNAMIC_RESOLUTION_OVERRIDE=1; shift ;;
         --monitors)           MONITORS_OVERRIDE="${2:-}"; shift; shift || true ;;
@@ -135,6 +140,8 @@ ${C_BOLD}Usage:${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--monitor-order${C_R} ${C_KEY}<ids>${C_R} ${C_KEY}<profile>${C_R}  ${C_DIM}Multi/span/expand: monitor IDs in order (or a description substring, e.g. "ASUS", to survive port/id renumbering across reboots)${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--set-monitor-mode${C_R} ${C_KEY}<pantalla>${C_R} ${C_KEY}<WxH[@Hz]>${C_R} ${C_DIM}Change a monitor's resolution live, no session needed (map panel action)${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--set-rdp-size${C_R} ${C_KEY}<WxH>${C_R} ${C_KEY}[perfil]${C_R}        ${C_DIM}Resize the RUNNING session's RDP window (remote follows via dynamic-resolution)${C_R}
+  ${C_CMD}rdp-connect${C_R} ${C_FLAG}--toggle-view-only${C_R} ${C_KEY}[perfil]${C_R}   ${C_DIM}Toggle View-Only input shield on running session (keybind Mod+F12)${C_R}
+  ${C_CMD}rdp-connect${C_R} ${C_FLAG}--view-only${C_R} ${C_KEY}<profile>${C_R}          ${C_DIM}Launch session with View-Only input shield active${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--client${C_R} ${C_KEY}<x11|sdl|wayland|ironrdp>${C_R} ${C_KEY}<profile>${C_R}  ${C_DIM}Choose the RDP client binary (FreeRDP3 / IronRDP)${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--extra-args${C_R} ${C_KEY}<args>${C_R} ${C_KEY}<profile>${C_R}  ${C_DIM}Pass volatile extra arguments to RDP client (e.g. "/multimon:force")${C_R}
   ${C_CMD}rdp-connect${C_R} ${C_FLAG}--version${C_R} | ${C_FLAG}-V${C_R}               ${C_DIM}Show version${C_R}
@@ -491,6 +498,128 @@ if [ "${1:-}" == "--set-rdp-size" ]; then
     exit 0
 fi
 
+# --- MODO TOGGLE SOLO VER (VIEW-ONLY SHIELD): rdp-connect --toggle-view-only [perfil] ---
+# Toggles the transparent input-shield overlay (ui/shield.qml) for the focused
+# RDP session (or specified profile). When active, all mouse, wheel, and keyboard
+# inputs are absorbed locally so nothing reaches the remote Windows desktop.
+# Mod+F12 (allow-inhibiting=false) invokes this handler on the fly.
+if [ "${1:-}" == "--toggle-view-only" ]; then
+    _TARGET_PROFILE="${2:-}"
+
+    # 1. Check if a shield is ALREADY active.
+    # While the shield overlay is up, layer-shell has focus so focused-window
+    # is null. Checking active shields first ensures toggling OFF always succeeds.
+    _active_shield_file=""
+    _active_shield_profile=""
+    for _s_file in "${XDG_RUNTIME_DIR:-/tmp}"/rdp-shield-*.pid; do
+        [ -f "$_s_file" ] || continue
+        _s_pid=$(cat "$_s_file" 2>/dev/null || true)
+        if [ -n "$_s_pid" ] && kill -0 "$_s_pid" 2>/dev/null; then
+            _active_shield_file="$_s_file"
+            _p_ext="${_s_file##*/rdp-shield-}"
+            _active_shield_profile="${_p_ext%.pid}"
+            break
+        else
+            rm -f "$_s_file"
+        fi
+    done
+
+    if [ -n "$_active_shield_file" ] && { [ -z "$_TARGET_PROFILE" ] || [ "$_TARGET_PROFILE" = "$_active_shield_profile" ]; }; then
+        _s_pid=$(cat "$_active_shield_file" 2>/dev/null || true)
+        [ -n "$_s_pid" ] && kill "$_s_pid" 2>/dev/null || true
+        rm -f "$_active_shield_file"
+        notify-send -u normal -a "RDP Connect" -i input-gaming "Control RDP" "🎮 Control interactivo RESTAURADO (${_active_shield_profile})" 2>/dev/null || true
+        exit 0
+    fi
+
+    # 2. No active shield: auto-detect target session from focused window
+    if [ -z "$_TARGET_PROFILE" ]; then
+        _focused_app=$(compositor_get_focused_window)
+        if [[ "$_focused_app" =~ ^rdp-(.+)$ ]]; then
+            _TARGET_PROFILE="${BASH_REMATCH[1]}"
+        fi
+    fi
+
+    # Fallback: if no profile identified from focus, scan running sessions
+    if [ -z "$_TARGET_PROFILE" ]; then
+        _active_profiles=()
+        for _pf in "$PROFILES_DIR"/*.env; do
+            [ -f "$_pf" ] || continue
+            _pname=$(basename "$_pf" .env)
+            if compositor_find_window "rdp-${_pname}"; then
+                _active_profiles+=("$_pname")
+            fi
+        done
+        if [ "${#_active_profiles[@]}" -eq 1 ]; then
+            _TARGET_PROFILE="${_active_profiles[0]}"
+        elif [ "${#_active_profiles[@]}" -eq 0 ]; then
+            notify-send -u low -a "RDP Connect" "RDP Solo Ver" "No hay ninguna sesión RDP activa/enfocada." 2>/dev/null || true
+            exit 0
+        else
+            notify-send -u low -a "RDP Connect" "RDP Solo Ver" "Varias sesiones activas: enfoque la ventana deseada o indique el perfil." 2>/dev/null || true
+            exit 1
+        fi
+    fi
+
+    _shield_pid_file="${XDG_RUNTIME_DIR:-/tmp}/rdp-shield-${_TARGET_PROFILE}.pid"
+    _shield_ui=""
+    for candidate in \
+        "${HOME}/.config/rdp/ui/shield.qml" \
+        "/usr/share/rdp-connect/ui/shield.qml" \
+        "${SCRIPT_DIR}/../ui/shield.qml" \
+        "${SCRIPT_DIR}/ui/shield.qml"; do
+        if [ -f "$candidate" ]; then
+            _shield_ui="$candidate"
+            break
+        fi
+    done
+    if [ -z "$_shield_ui" ]; then
+        echo "rdp-connect: ui/shield.qml no encontrado." >&2
+        notify-send -u critical -a "RDP Connect" "Error RDP" "Componente visual ui/shield.qml no encontrado." 2>/dev/null || true
+        exit 1
+    fi
+
+    # Target output, workspace, and window size scoping
+    _target_output=""
+    _target_ws_id=""
+    _target_w=""
+    _target_h=""
+    case "${COMPOSITOR:-}" in
+        niri)
+            _win_json=$(niri msg --json windows 2>/dev/null | jq -c --arg app "rdp-${_TARGET_PROFILE}" '[.[] | select(.app_id == $app)][0] // empty' 2>/dev/null || true)
+            if [ -n "$_win_json" ]; then
+                _target_ws_id=$(jq -r '.workspace_id // empty' <<< "$_win_json")
+                _target_w=$(jq -r '.layout.window_size[0] // empty' <<< "$_win_json")
+                _target_h=$(jq -r '.layout.window_size[1] // empty' <<< "$_win_json")
+                if [ -n "$_target_ws_id" ]; then
+                    _target_output=$(niri msg --json workspaces 2>/dev/null | jq -r --argjson wsid "$_target_ws_id" '.[] | select(.id == $wsid) | .output // empty' 2>/dev/null || true)
+                fi
+            fi
+            ;;
+        ''|hypr)
+            _win_json=$(hyprctl clients -j 2>/dev/null | jq -c --arg cls "rdp-${_TARGET_PROFILE}" '[.[] | select(.class == $cls)][0] // empty' 2>/dev/null || true)
+            if [ -n "$_win_json" ]; then
+                _target_ws_id=$(jq -r '.workspace.id // empty' <<< "$_win_json")
+                _target_output=$(jq -r '.monitor // empty' <<< "$_win_json")
+                _target_w=$(jq -r '.size[0] // empty' <<< "$_win_json")
+                _target_h=$(jq -r '.size[1] // empty' <<< "$_win_json")
+            fi
+            ;;
+    esac
+
+    RDP_SHIELD_PROFILE="${_TARGET_PROFILE}" \
+    RDP_SHIELD_OUTPUT="${_target_output}" \
+    RDP_SHIELD_WS="${_target_ws_id}" \
+    RDP_SHIELD_W="${_target_w:-1920}" \
+    RDP_SHIELD_H="${_target_h:-1080}" \
+    RDP_COMPOSITOR="${COMPOSITOR:-niri}" \
+    quickshell -p "${_shield_ui}" >/dev/null 2>&1 &
+    _qs_pid=$!
+    echo "$_qs_pid" > "$_shield_pid_file"
+    notify-send -u normal -a "RDP Connect" -i security-high "Solo Ver (Sin Control)" "👁️ Modo Solo Ver ACTIVADO (${_TARGET_PROFILE})\nPresioná Mod+F12 para interactuar" 2>/dev/null || true
+    exit 0
+fi
+
 # --- MODO ACTUALIZAR PROFILES: rdp-connect --update-profiles ---
 # Idempotently append the monitor-layout block (MONITORS / MONITOR_ORDER /
 # MONITOR_<id> / DYNAMIC_RESOLUTION, all commented out) to every existing
@@ -674,6 +803,7 @@ QS_CLIPBOARD=""
 QS_DRIVE=""
 QS_USB=""
 QS_WEBCAM=""
+QS_VIEW_ONLY=""
 QS_SMART_SIZING=""
 QS_RDP_SIZE=""
 QS_RDP_FIT=""
@@ -702,7 +832,7 @@ run_quickshell_selector() {
     local p_entries=()
     for _pf in "$PROFILES_DIR"/*.env; do
         [ -f "$_pf" ] || continue
-        local _pn _ph _pu _ppass _pdom _pa _pc _pd _pusb _pweb _m_ord _m_arr _psmart _pmode _pmultimon
+        local _pn _ph _pu _ppass _pdom _pa _pc _pd _pusb _pweb _pview _m_ord _m_arr _psmart _pmode _pmultimon
         _pn=$(basename "$_pf" .env)
         _ph=$(grep -m1 '^HOST=' "$_pf" 2>/dev/null | cut -d= -f2- | sed 's/^"//; s/" *#.*//; s/"$//' || true)
         _pu=$(grep -m1 '^USER_RDP=' "$_pf" 2>/dev/null | cut -d= -f2- | sed 's/^"//; s/" *#.*//; s/"$//' || true)
@@ -713,6 +843,7 @@ run_quickshell_selector() {
         _pd=$(grep -m1 '^DRIVE_REDIRECT=' "$_pf" 2>/dev/null | cut -d= -f2- | tr -cd '0-9' || echo "1")
         _pusb=$(grep -m1 '^USB_REDIRECT=' "$_pf" 2>/dev/null | cut -d= -f2- | tr -cd '0-9' || echo "0")
         _pweb=$(grep -m1 '^WEBCAM_REDIRECT=' "$_pf" 2>/dev/null | cut -d= -f2- | tr -cd '0-9' || echo "0")
+        _pview=$(grep -m1 '^VIEW_ONLY=' "$_pf" 2>/dev/null | cut -d= -f2- | tr -cd '0-9' || echo "0")
         _psmart=$(grep -m1 '^SMART_SIZING=' "$_pf" 2>/dev/null | cut -d= -f2- | tr -cd '0-9' || echo "0")
         _pmode=$(grep -m1 '^MONITOR_MODE=' "$_pf" 2>/dev/null | cut -d= -f2- | sed 's/^"//; s/" *#.*//; s/"$//' || true)
         _pmultimon=0
@@ -747,11 +878,12 @@ run_quickshell_selector() {
             --argjson drive "${_pd:-1}" \
             --argjson usb "${_pusb:-0}" \
             --argjson webcam "${_pweb:-0}" \
+            --argjson view_only "${_pview:-0}" \
             --argjson smart_sizing "${_psmart:-0}" \
             --argjson multimon "${_pmultimon:-0}" \
             --arg monitor_mode "${_pmode:-single}" \
             --argjson monitors "${_m_arr}" \
-            '{name: $name, host: $host, user: $user, pass: $pass, domain: $domain, client: $client, fullscreen: $fullscreen, audio: $audio, clipboard: $clipboard, drive: $drive, usb: $usb, webcam: $webcam, smart_sizing: $smart_sizing, multimon: $multimon, monitor_mode: $monitor_mode, monitors: $monitors, rdp_size: $rdp_size, rdp_fit: $rdp_fit}')" )
+            '{name: $name, host: $host, user: $user, pass: $pass, domain: $domain, client: $client, fullscreen: $fullscreen, audio: $audio, clipboard: $clipboard, drive: $drive, usb: $usb, webcam: $webcam, view_only: $view_only, smart_sizing: $smart_sizing, multimon: $multimon, monitor_mode: $monitor_mode, monitors: $monitors, rdp_size: $rdp_size, rdp_fit: $rdp_fit}')" )
     done
 
     local profiles_json="[]"
@@ -796,6 +928,7 @@ run_quickshell_selector() {
             QS_FULLSCREEN=$(jq -r 'if .fullscreen == false then 0 else 1 end' "${result_file}" 2>/dev/null || echo 1)
             QS_EXTRA_ARGS=$(jq -r '.extra_args // ""' "${result_file}" 2>/dev/null || true)
             QS_SMART_SIZING=$(jq -r 'if .smart_sizing == true then 1 else 0 end' "${result_file}" 2>/dev/null || echo 0)
+            QS_VIEW_ONLY=$(jq -r 'if .view_only == true then 1 else 0 end' "${result_file}" 2>/dev/null || echo 0)
             QS_RDP_SIZE=$(jq -r '.rdp_size // ""' "${result_file}" 2>/dev/null || true)
             QS_RDP_FIT=$(jq -r '.rdp_fit // ""' "${result_file}" 2>/dev/null || true)
             QS_MULTIMON=$(jq -r 'if .multimon == true then 1 else 0 end' "${result_file}" 2>/dev/null || echo 0)
@@ -858,7 +991,7 @@ ENV_FILE="$PROFILES_DIR/${PROFILE}.env"
 HOST="" USER_RDP="" PASS_RDP="" DOMAIN=""
 VPN_CHECK="" PREFERRED_WS="" LANG_OVERRIDE=""
 # shellcheck disable=SC2034  # pre-init for set -u safety; consumed by build_*_flags fns
-USB_REDIRECT="" USB_DEVICE_IDS="" DRIVE_REDIRECT="" SHARE_DIR="" CLIPBOARD_SYNC="" WEBCAM_REDIRECT="" DISABLE_DPI="" FULLSCREEN=""
+USB_REDIRECT="" USB_DEVICE_IDS="" DRIVE_REDIRECT="" SHARE_DIR="" CLIPBOARD_SYNC="" WEBCAM_REDIRECT="" DISABLE_DPI="" FULLSCREEN="" VIEW_ONLY="" IGNORE_SUPER=""
 
 # Carga segura de variables — abort on parser failure (F3 security boundary).
 # parse_env_safe prints 'parse_env_safe: <file>:<line>: <reason>' to stderr;
@@ -868,6 +1001,8 @@ parse_env_safe "$ENV_FILE" profile || {
     notify-send -u critical "RDP Error" "Perfil '$PROFILE' inválido. Ver consola." 2>/dev/null || true
     exit 1
 }
+
+_eff_view_only="${VIEW_ONLY_OVERRIDE:-${QS_VIEW_ONLY:-${VIEW_ONLY:-0}}}"
 
 # T2.1: Trim leading/trailing whitespace from network-identifier fields so
 # `VPN_CHECK=" "`, `VPN_CHECK="  10.8.0.1  "`, or `HOST="  server  "` (common
@@ -894,6 +1029,7 @@ if [ -n "${QS_PROFILE:-}" ]; then
     [ -n "${QS_CLIENT:-}" ] && CLIENT="$QS_CLIENT" && _client_override="$QS_CLIENT" && set_profile_key "$ENV_FILE" "CLIENT" "$QS_CLIENT"
     [ -n "${QS_FULLSCREEN:-}" ] && FULLSCREEN="$QS_FULLSCREEN" && set_profile_key "$ENV_FILE" "FULLSCREEN" "$QS_FULLSCREEN"
     [ -n "${QS_SMART_SIZING:-}" ] && SMART_SIZING="$QS_SMART_SIZING" && set_profile_key "$ENV_FILE" "SMART_SIZING" "$QS_SMART_SIZING"
+    [ -n "${QS_VIEW_ONLY:-}" ] && VIEW_ONLY="$QS_VIEW_ONLY"
     # T11-B1 (S10): fixed resolution + fit from the RESOLUCIONES controls. The
     # UI always sends both keys, so a non-empty rdp_fit means "settings
     # present" (an old result without them leaves the profile untouched). The
@@ -1311,6 +1447,15 @@ cleanup() {
     #
     # `_LOCK_ACQUIRED` is kept for diagnostic purposes (logging) but no
     # longer gates any file operation.
+    
+    # Clean up any active view-only shield for this profile
+    local _shield_pid_file="${XDG_RUNTIME_DIR:-/tmp}/rdp-shield-${PROFILE}.pid"
+    if [ -f "$_shield_pid_file" ]; then
+        local _s_pid
+        _s_pid=$(cat "$_shield_pid_file" 2>/dev/null || true)
+        [ -n "$_s_pid" ] && kill "$_s_pid" 2>/dev/null || true
+        rm -f "$_shield_pid_file"
+    fi
     :
 }
 trap cleanup EXIT
@@ -1772,6 +1917,23 @@ build_drive_flags
 build_clipboard_flags
 build_webcam_flags
 
+# Tecla Super / Mod (0x15b=VK_LWIN, 0x15c=VK_RWIN): remap a 0x0
+# para que al usar atajos del compositor (Mod+...) no se abra
+# el menú Inicio en el Windows remoto.
+KBD_FLAGS=()
+_eff_ignore_super="${IGNORE_SUPER_OVERRIDE:-${IGNORE_SUPER:-1}}"
+if [ "$_eff_ignore_super" = "1" ]; then
+    KBD_FLAGS=("/kbd:remap:0x15b=0x0,remap:0x15c=0x0")
+    log_event "INFO" "Tecla Super (Mod) bloqueada en RDP: previene apertura del menú Inicio con atajos."
+fi
+
+# Modo Solo Ver nativo: deshabilitar captura de teclado y movimiento de mouse
+VIEW_ONLY_FLAGS=()
+if [ "${_eff_view_only:-0}" = "1" ]; then
+    VIEW_ONLY_FLAGS=("-grab-keyboard" "-grab-mouse" "-mouse-motion")
+    log_event "INFO" "Modo Solo Ver nativo activo: grab de teclado/mouse deshabilitado."
+fi
+
 # Argumentos extra volátiles (Quickshell selector o flag CLI --extra-args)
 EXTRA_FLAGS=()
 _effective_extra="${_EXTRA_ARGS_OVERRIDE:-${QS_EXTRA_ARGS:-}}"
@@ -1808,6 +1970,14 @@ if [ "${_EFF_MODE:-multi}" = "multi" ]; then
     fi
 fi
 
+# FreeRDP (SDL and X11 clients) skips its "update size to monitor" step
+# while smart-sizing is on: with no /size: anchor the session stays at the
+# client default 1024x768 stretched to the window. In single mode with no
+# explicit canvas (MONITOR_<id> cap / niri RDP_SIZE) anchor the canvas to
+# the target monitor's native resolution — the exclusion below remains the
+# single place that decides the /smart-sizing vs +dynamic-resolution set.
+apply_smart_sizing_anchor "${_EFF_MODE:-}" "$(get_monitors_json)" "${_SINGLE_OUTPUT_ID:-}"
+
 # FreeRDP: /smart-sizing y +dynamic-resolution son mutuamente excluyentes
 if printf '%s\n' "${EXTRA_FLAGS[@]}" | grep -qE '^/smart-sizing(:|$)'; then
     _filtered_mon_flags=()
@@ -1836,7 +2006,7 @@ case "$_eff_client" in
         _RDP_CLIENT=sdl-freerdp3
         export FREERDP_WLROOTS_HACK=1
         export SDL_VIDEODRIVER=wayland
-        CLIENT_FLAGS=("+grab-keyboard" "/mouse-motion")
+        CLIENT_FLAGS=("-grab-keyboard" "/mouse-motion")
         _gfx_flag=""   # no /gfx for SDL — bitmap rendering
         if [ ! -f "$HOME/.config/freerdp/sdl-freerdp.json" ]; then
             mkdir -p "$HOME/.config/freerdp"
@@ -2075,6 +2245,12 @@ if [ "${COMPOSITOR:-}" != "none" ]; then
     else
         log_event "WARN" "Ventana $WM_CLASS: geometría no soportada bajo compositor ${COMPOSITOR}." 2>/dev/null || true
     fi
+
+    # VIEW_ONLY auto-activation at launch
+    if [ "${_eff_view_only:-0}" = "1" ]; then
+        log_event "INFO" "Iniciando sesión en modo Solo Ver (VIEW_ONLY=1)..." 2>/dev/null || true
+        "$0" --toggle-view-only "$PROFILE" || true
+    fi
 ) &
 fi  # end COMPOSITOR != none (D9: no dispatcher subshell under none)
 
@@ -2126,12 +2302,14 @@ echo "$PASS_RDP" | { exec 200>&-; ${_RDP_CLIENT} \
   /cert:tofu \
   "${MON_FLAGS[@]}" \
   "${DPI_FLAGS[@]}" \
-  +grab-keyboard \
+  -grab-keyboard \
   /async-update \
   /mouse-motion \
   "${SOUND_FLAGS[@]}" \
   "${CLIENT_FLAGS[@]}" \
   "${CLIPBOARD_FLAGS[@]}" \
+  "${KBD_FLAGS[@]}" \
+  "${VIEW_ONLY_FLAGS[@]}" \
   +smartcard \
   +printer \
   "${DRIVE_FLAGS[@]}" \

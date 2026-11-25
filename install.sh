@@ -224,6 +224,11 @@ do_install() {
         cp "${SRC_UI}" "${CONFIG_DIR}/ui/shell.qml"
         success "Quickshell modal UI installed → ~/.config/rdp/ui/shell.qml"
     fi
+    if [[ -f "${SCRIPT_DIR}/ui/shield.qml" ]]; then
+        elevated_cp "${SCRIPT_DIR}/ui/shield.qml" "${DATA_DIR}/ui/shield.qml" 2>/dev/null || true
+        cp "${SCRIPT_DIR}/ui/shield.qml" "${CONFIG_DIR}/ui/shield.qml"
+        success "Quickshell View-Only shield installed → ~/.config/rdp/ui/shield.qml"
+    fi
 
     # 5. i18n & Template
     step "Installing templates and translations..."

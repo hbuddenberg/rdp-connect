@@ -59,3 +59,46 @@ value. The engine MUST NOT abort the session on a scale-parse failure.
 - GIVEN `hyprctl monitors -j` returns `"scale": "auto"`
 - WHEN the engine computes DPI flags
 - THEN the engine falls back to 100% with a `WARN` log line and does NOT abort
+
+### Requirement: Single-mode smart-sizing canvas anchor
+
+In single mode with smart-sizing active (`/smart-sizing` in the extra flags)
+and no `/size:` flag already present in `MON_FLAGS`, the engine MUST anchor
+the canvas to the TARGET monitor's NATIVE PHYSICAL resolution: the monitor's
+logical `w`/`h` multiplied by its `scale` (null, non-numeric or `<= 0` scale
+counts as `1`). The target monitor is resolved from the canonical model by
+exact id, then exact description, then case-insensitive description
+substring; an empty or unmatched token falls back to the first monitor (the
+same monitor the DPI scale is read from). The physical-to-logical
+conversion (division by the monitor scale) MUST stay confined to the
+Hyprland adapter — the anchor MUST use multiplication only. If no usable
+resolution can be derived (empty or invalid monitor JSON, missing or
+unusable geometry), the engine MUST NOT abort: it logs a `WARN`-level
+entry, removes the `/smart-sizing` flag, and keeps `+dynamic-resolution`
+(dynamic resolution stays). An existing `/size:` flag (a `MONITOR_<id>` cap
+or the niri `RDP_SIZE` branch) wins and is never duplicated, and
+span/multi/none modes are never touched.
+
+#### Scenario: Anchor prepends the target monitor's native resolution
+
+- GIVEN single mode, `EXTRA_FLAGS` containing `/smart-sizing`, `MON_FLAGS` without any `/size:` flag, and the canonical monitor `{"id":"DP-1","w":1920,"h":1080,"scale":1.3333333333333333}`
+- WHEN the engine applies the smart-sizing anchor with target token `DP-1`
+- THEN `MON_FLAGS` becomes `/size:2560x1440` followed by the previous flags in order
+- AND `EXTRA_FLAGS` still contains `/smart-sizing`
+- AND an `INFO` log line names the size and the target monitor id
+- AND (manual-verify: connect in single mode with `SMART_SIZING=1`; the session opens at the monitor's native resolution, not 1024x768)
+
+#### Scenario: Explicit /size wins and is never duplicated
+
+- GIVEN single mode, smart-sizing active, and `MON_FLAGS` already containing a `/size:` flag (a `MONITOR_<id>` cap or the niri `RDP_SIZE` branch)
+- WHEN the engine applies the smart-sizing anchor
+- THEN `MON_FLAGS` and `EXTRA_FLAGS` are unchanged and nothing is logged
+
+#### Scenario: Degrade without monitor information keeps dynamic resolution
+
+- GIVEN single mode, `EXTRA_FLAGS` containing `/smart-sizing` and `/smart-sizing:1280x800`, `MON_FLAGS` without any `/size:` flag, and canonical monitor JSON `[]`
+- WHEN the engine applies the smart-sizing anchor
+- THEN `MON_FLAGS` is unchanged
+- AND every `/smart-sizing` element is removed from `EXTRA_FLAGS` (the other flags kept in order)
+- AND a `WARN` log line reports that smart-sizing is omitted and `+dynamic-resolution` is kept
+- AND the session still launches (the engine does not abort)

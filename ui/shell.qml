@@ -58,6 +58,7 @@ PanelWindow {
     property bool optUsb: false
     property bool optWebcam: false
     property bool optSmartSizing: false
+    property bool optViewOnly: false
     property bool optMultimon: false
     property string optClient: "x11"
     property bool optFullscreen: true
@@ -139,6 +140,7 @@ PanelWindow {
         root.optWebcam = (p.webcam === 1);
         root.optFullscreen = (p.fullscreen !== 0);
         root.optSmartSizing = (p.smart_sizing === 1);
+        root.optViewOnly = (p.view_only === 1);
         root.optClient = (p.client && p.client.length > 0) ? p.client : "x11";
         root.optExtraArgs = "";
 
@@ -338,6 +340,7 @@ PanelWindow {
             usb: root.optUsb,
             webcam: root.optWebcam,
             smart_sizing: root.optSmartSizing,
+            view_only: root.optViewOnly,
             multimon: root.optMultimon,
             // T11-B2: "" means dynamic (the engine clears RDP_SIZE); a fixed
             // size is sent only when it validates.
@@ -1393,6 +1396,33 @@ PanelWindow {
                                         checked: !root.optMultimon && root.optSmartSizing
                                         enabled: !root.optMultimon
                                         onToggled: root.optSmartSizing = checked
+                                    }
+                                }
+                            }
+
+                            // Solo Ver (Modo Observador) Switch
+                            Rectangle {
+                                Layout.fillWidth: true
+                                height: 44
+                                radius: 4
+                                color: root.colCard
+                                border.color: root.colBorder
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 12
+                                    anchors.rightMargin: 12
+                                    spacing: 10
+                                    Text { text: "👁️"; font.pixelSize: 15; color: root.colAccent }
+                                    Text {
+                                        text: "Solo Ver (Modo Observador)"
+                                        color: root.colFg
+                                        font.pixelSize: 12
+                                        Layout.fillWidth: true
+                                        elide: Text.ElideNone
+                                    }
+                                    Switch {
+                                        checked: root.optViewOnly
+                                        onToggled: root.optViewOnly = checked
                                     }
                                 }
                             }

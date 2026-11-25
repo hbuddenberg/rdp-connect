@@ -165,6 +165,21 @@ load test_helper
   [ "${#WEBCAM_FLAGS[@]}" -eq 0 ] || fail "WEBCAM_FLAGS must be empty when no camera detected"
 }
 
+@test "webcam_on_with_no_camera_survives_strict_mode" {
+  # Regression backstop: under set -euo pipefail, an lsusb pipeline with
+  # no matching camera must NOT abort the engine via grep returning rc=1.
+  run bash -c '
+    set -euo pipefail
+    source "'"${LIB_FILE}"'"
+    log_event() { :; }
+    WEBCAM_REDIRECT=1 _HAS_USB=1
+    lsusb() { echo "Bus 001 Device 001: ID 1d6b:0002 Linux Foundation 2.0 root hub"; }
+    build_webcam_flags
+    [ "${#WEBCAM_FLAGS[@]}" -eq 0 ]
+  '
+  assert_success
+}
+
 @test "webcam_on_with_unsupported_build_silent_skip" {
   # WEBCAM_REDIRECT=1 but xfreerdp3 lacks /usb: -> silent-skip + WARN
   WEBCAM_REDIRECT=1 _HAS_USB=0

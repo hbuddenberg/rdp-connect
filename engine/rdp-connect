@@ -506,37 +506,22 @@ fi
 if [ "${1:-}" == "--toggle-view-only" ]; then
     _TARGET_PROFILE="${2:-}"
 
-    # 1. Check if a shield is ALREADY active.
-    # While the shield overlay is up, layer-shell has focus so focused-window
-    # is null. Checking active shields first ensures toggling OFF always succeeds.
-    _active_shield_file=""
-    _active_shield_profile=""
-    for _s_file in "${XDG_RUNTIME_DIR:-/tmp}"/rdp-shield-*.pid; do
-        [ -f "$_s_file" ] || continue
-        _s_pid=$(cat "$_s_file" 2>/dev/null || true)
-        if [ -n "$_s_pid" ] && kill -0 "$_s_pid" 2>/dev/null; then
-            _active_shield_file="$_s_file"
-            _p_ext="${_s_file##*/rdp-shield-}"
-            _active_shield_profile="${_p_ext%.pid}"
-            break
-        else
-            rm -f "$_s_file"
-        fi
-    done
-
-    if [ -n "$_active_shield_file" ] && { [ -z "$_TARGET_PROFILE" ] || [ "$_TARGET_PROFILE" = "$_active_shield_profile" ]; }; then
-        _s_pid=$(cat "$_active_shield_file" 2>/dev/null || true)
-        [ -n "$_s_pid" ] && kill "$_s_pid" 2>/dev/null || true
-        rm -f "$_active_shield_file"
-        notify-send -u normal -a "RDP Connect" -i input-gaming "Control RDP" "🎮 Control interactivo RESTAURADO (${_active_shield_profile})" 2>/dev/null || true
-        exit 0
-    fi
-
-    # 2. No active shield: auto-detect target session from focused window
+    # 1. Identify target profile: from argument, or focused window, or active workspace
     if [ -z "$_TARGET_PROFILE" ]; then
         _focused_app=$(compositor_get_focused_window)
         if [[ "$_focused_app" =~ ^rdp-(.+)$ ]]; then
             _TARGET_PROFILE="${BASH_REMATCH[1]}"
+        fi
+    fi
+
+    # Under Niri: if focused-window was not matched, check active window on focused workspace
+    if [ -z "$_TARGET_PROFILE" ] && [ "${COMPOSITOR:-}" = "niri" ]; then
+        _active_ws_id=$(niri msg --json workspaces 2>/dev/null | jq -r '[.[] | select(.is_focused == true)][0].id // empty' 2>/dev/null || true)
+        if [ -n "$_active_ws_id" ]; then
+            _ws_app=$(niri msg --json windows 2>/dev/null | jq -r --argjson wsid "$_active_ws_id" '[.[] | select(.workspace_id == $wsid and (.app_id | test("^rdp-")))][0].app_id // empty' 2>/dev/null || true)
+            if [[ "$_ws_app" =~ ^rdp-(.+)$ ]]; then
+                _TARGET_PROFILE="${BASH_REMATCH[1]}"
+            fi
         fi
     fi
 
@@ -561,7 +546,26 @@ if [ "${1:-}" == "--toggle-view-only" ]; then
         fi
     fi
 
+    # 2. Check if a shield is ALREADY active for THIS target profile
     _shield_pid_file="${XDG_RUNTIME_DIR:-/tmp}/rdp-shield-${_TARGET_PROFILE}.pid"
+    _is_active=0
+    if [ -f "$_shield_pid_file" ]; then
+        _cur_pid=$(cat "$_shield_pid_file" 2>/dev/null || true)
+        if [ -n "$_cur_pid" ] && kill -0 "$_cur_pid" 2>/dev/null; then
+            _is_active=1
+        else
+            rm -f "$_shield_pid_file"
+        fi
+    fi
+
+    if [ "$_is_active" -eq 1 ]; then
+        # TOGGLE OFF: Deactivate ONLY this profile's shield (leaving other RDP shields intact)
+        _cur_pid=$(cat "$_shield_pid_file" 2>/dev/null || true)
+        [ -n "$_cur_pid" ] && kill "$_cur_pid" 2>/dev/null || true
+        rm -f "$_shield_pid_file"
+        notify-send -u normal -a "RDP Connect" -i input-gaming "Control RDP" "🎮 Control interactivo RESTAURADO (${_TARGET_PROFILE})" 2>/dev/null || true
+        exit 0
+    fi
     _shield_ui=""
     for candidate in \
         "${HOME}/.config/rdp/ui/shield.qml" \

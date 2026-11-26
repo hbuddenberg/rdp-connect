@@ -5,6 +5,8 @@ load test_helper
 
 setup() {
   setup_test_home
+  mkdir -p "${HOME}/.config/rdp/i18n" "${HOME}/.config/rdp/profiles"
+  cp "${REPO_ROOT}/i18n"/*.env "${HOME}/.config/rdp/i18n/"
 }
 
 @test "parse_env_safe_accepts_VIEW_ONLY" {
